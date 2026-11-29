@@ -8,7 +8,7 @@ const check = process.argv.includes("--check");
 const result = await build({
   absWorkingDir: root,
   entryPoints: tests
-    ? { protocol: "web/src/protocol.ts", touchpad: "web/src/touchpad.ts" }
+    ? { protocol: "web/src/protocol.ts", touchpad: "web/src/touchpad.ts", errors: "web/src/errors.ts", transport: "web/src/transport.ts" }
     : { app: "web/src/app.ts", style: "web/style.css" },
   outdir: tests ? "tests/.generated" : "web/dist",
   bundle: true,

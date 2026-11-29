@@ -12,8 +12,24 @@ function keyButton([label, usage, units = 1, shifted]: Key): HTMLButtonElement {
   }
   const legend = document.createElement("span");
   legend.textContent = label;
-  button.append(legend);
-  button.setAttribute("aria-label", label);
+  const special: Record<number, readonly [string, string]> = {
+    40: ["回车", "M20 5v8H4m5-5-5 5 5 5"],
+    88: ["数字键盘回车", "M20 5v8H4m5-5-5 5 5 5"],
+    42: ["退格", "M9 5h11v14H9l-7-7 7-7Zm4 4 5 6m0-6-5 6"],
+    225: ["Shift", "m3 12 9-9 9 9h-5v9H8v-9H3Z"],
+    229: ["右 Shift", "m3 12 9-9 9 9h-5v9H8v-9H3Z"],
+  };
+  const glyph = special[usage];
+  if (glyph) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", glyph[1]);
+    svg.append(path);
+    button.append(svg);
+  } else button.append(legend);
+  button.setAttribute("aria-label", glyph?.[0] || label);
   button.dataset[usage >= 224 ? "modifier" : "key"] = String(usage);
   button.dataset.units = String(units);
   button.style.gridColumn = `span ${units * 4}`;
@@ -29,7 +45,8 @@ function mobileRow(keys: readonly Key[]): HTMLDivElement {
     else if (typeof key === "string") {
       child = document.createElement("button");
       child.textContent = label;
-      child.dataset.keyLayer = key;
+      if (key === "undo") child.dataset.shortcut = key;
+      else child.dataset.keyLayer = key;
       if (key === "functions") child.setAttribute("aria-pressed", "false");
     } else {
       child = keyButton([label, key, units, shifted]);

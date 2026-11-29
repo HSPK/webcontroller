@@ -6,6 +6,7 @@ interface Options {
   ready: () => boolean;
   enabled: () => boolean;
   changed: () => void;
+  waiting: () => void;
 }
 
 export class InputSurface {
@@ -18,7 +19,9 @@ export class InputSurface {
   private readonly text = element("text", HTMLTextAreaElement);
   private readonly layer = element("input-touchpad", HTMLElement);
   private readonly panel = element("panel-input", HTMLElement);
-  private readonly toggle = element("surface-toggle", HTMLButtonElement);
+  private readonly textOption = element("surface-text", HTMLButtonElement);
+  private readonly pointerOption = element("surface-pointer", HTMLButtonElement);
+  private readonly badge = element("pointer-badge", HTMLElement);
   private readonly pad: Touchpad;
 
   constructor(private readonly options: Options) {
@@ -35,12 +38,30 @@ export class InputSurface {
     this.layer.addEventListener("wheel", (event) => {
       if (!this.pad.enabled()) event.preventDefault();
     }, { capture: true, passive: false });
-    for (const kind of ["pointerdown", "mousedown"] as const) {
-      this.toggle.addEventListener(kind, (event) => event.preventDefault());
+    for (const kind of ["pointerdown", "touchstart"] as const) {
+      this.layer.addEventListener(kind, () => {
+        if (options.ready() && !options.enabled()) {
+          this.draining = this.pointerContacts.size > 0;
+          options.waiting();
+          this.render();
+        }
+      }, { passive: true });
     }
-    this.toggle.addEventListener("click", () => {
-      if (!options.ready()) return;
-      this.setPointer(!this.pointer);
+    const choices = [this.textOption, this.pointerOption];
+    choices.forEach((button, index) => {
+      for (const kind of ["pointerdown", "mousedown"] as const) {
+        button.addEventListener(kind, (event) => event.preventDefault());
+      }
+      button.addEventListener("click", () => {
+        if (options.ready()) this.setPointer(index === 1);
+      });
+      button.addEventListener("keydown", (event) => {
+        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const target = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+        choices[target].click();
+        choices[target].focus({ preventScroll: true });
+      });
     });
     this.render();
   }
@@ -51,7 +72,8 @@ export class InputSurface {
 
   refresh(): void {
     if (!this.options.enabled() && this.pointerContacts.size && !this.draining) this.pad.cancel(false);
-    setDisabled(this.toggle, !this.options.ready());
+    setDisabled(this.textOption, !this.options.ready());
+    setDisabled(this.pointerOption, !this.options.ready());
     this.render();
   }
 
@@ -68,6 +90,7 @@ export class InputSurface {
   }
 
   private setPointer(pointer: boolean): void {
+    if (pointer === this.pointer) return;
     if (!pointer) this.pad.cancel(this.options.ready());
     this.pointer = pointer;
     this.render();
@@ -77,9 +100,13 @@ export class InputSurface {
   private render(): void {
     const visible = this.active || (this.draining && this.pointerContacts.size > 0);
     this.layer.hidden = !visible;
+    this.layer.tabIndex = this.pointer && visible ? 0 : -1;
+    this.badge.hidden = !visible;
     this.surface.dataset.pointer = String(visible);
-    this.toggle.setAttribute("aria-checked", String(this.pointer));
-    this.toggle.title = this.pointer ? "切换为文字编辑" : "切换为指针模式";
+    this.textOption.setAttribute("aria-checked", String(!this.pointer));
+    this.pointerOption.setAttribute("aria-checked", String(this.pointer));
+    this.textOption.tabIndex = this.pointer ? -1 : 0;
+    this.pointerOption.tabIndex = this.pointer ? 0 : -1;
   }
 
   private settle(): void {

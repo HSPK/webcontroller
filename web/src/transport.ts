@@ -1,6 +1,6 @@
 import { encodeFrame } from "./protocol";
 import type { CommandKind, CommandValues, EmptyKind } from "./protocol";
-import { errorMessage } from "./errors";
+import { errorMessage, isAuthenticationError } from "./errors";
 
 interface Ready {
   kind: "ready";
@@ -16,7 +16,8 @@ export interface Ack {
 }
 export type ConnectionState =
   | ({ connected: true } & Ready)
-  | { connected: false; connecting?: boolean; reason?: string };
+  | ({ connected: false; reason?: string } & DisconnectedState);
+interface DisconnectedState { connecting?: boolean; authFailed?: boolean; suspended?: boolean }
 interface Events { state: ConnectionState; latency: number }
 interface Pending {
   resolve: (ack: Ack) => void;
@@ -24,6 +25,8 @@ interface Pending {
   started: number;
   kind: CommandKind;
 }
+
+export class IntentionalCloseError extends Error {}
 
 function parseMessage(data: unknown): Ready | Ack | { kind: "error"; error?: string } {
   if (typeof data !== "string") throw new Error("收到无效的服务端消息");
@@ -57,6 +60,7 @@ export class Controller extends EventTarget {
   ready = false;
   pending = new Map<number, Pending>();
   timer: ReturnType<typeof setInterval> | null = null;
+  private connectTimeout: ReturnType<typeof setTimeout> | null = null;
 
   private emit<K extends keyof Events>(kind: K, detail: Events[K]): void {
     this.dispatchEvent(new CustomEvent(kind, { detail }));
@@ -67,14 +71,19 @@ export class Controller extends EventTarget {
   }
 
   connect(token: string): void {
-    this.close("正在建立新连接");
-    this.emit("state", { connected: false, connecting: true });
+    this.close("", { connecting: true });
     const url = new URL("/ws/control", location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(url);
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch (error) {
+      this.close(errorMessage(error));
+      return;
+    }
     this.socket = socket;
     this.sequence = 0;
-    const timeout = setTimeout(() => {
+    this.connectTimeout = setTimeout(() => {
       if (this.socket === socket && !this.ready) this.close("连接超时，请检查电脑端与网络");
     }, 4000);
     socket.addEventListener("open", () => {
@@ -85,7 +94,7 @@ export class Controller extends EventTarget {
       try {
         const message = parseMessage(event.data);
         if (message.kind === "ready") {
-          clearTimeout(timeout);
+          this.clearConnectTimeout();
           this.ready = true;
           this.emit("state", { ...message, connected: true });
           this.timer = setInterval(() => {
@@ -105,11 +114,11 @@ export class Controller extends EventTarget {
             this.emit("latency", Math.round(performance.now() - entry.started));
             entry.resolve(message);
           } else {
-            entry.reject(new Error(message.error || "电脑端输入失败"));
+            entry.reject(new Error(errorMessage(message.error || "电脑端输入失败")));
             this.close(message.error || "电脑端输入失败，连接已关闭");
           }
         } else if (message.kind === "error") {
-          this.close(message.error || "连接被拒绝");
+          this.close(message.error || "连接被拒绝，请检查电脑端后重新连接");
         } else {
           throw new Error("收到未知的服务端消息");
         }
@@ -117,12 +126,13 @@ export class Controller extends EventTarget {
         this.close(errorMessage(error));
       }
     });
-    socket.addEventListener("close", () => {
-      clearTimeout(timeout);
-      if (this.socket === socket) this.close("连接已断开，按键会由电脑端自动释放");
+    socket.addEventListener("close", (event) => {
+      if (this.socket !== socket) return;
+      const authFailed = isAuthenticationError(event.reason)
+        || [4001, 4401].includes(event.code) || (!this.ready && event.code === 1008);
+      this.close(authFailed ? "unauthorized" : event.reason || "连接已断开，按键会由电脑端自动释放", { authFailed });
     });
     socket.addEventListener("error", () => {
-      clearTimeout(timeout);
       if (this.socket === socket) this.close("网络连接失败，请检查 Wi-Fi 和防火墙");
     });
   }
@@ -157,7 +167,15 @@ export class Controller extends EventTarget {
     });
   }
 
-  close(reason = "控制已暂停"): void {
+  private clearConnectTimeout(): void {
+    if (this.connectTimeout !== null) clearTimeout(this.connectTimeout);
+    this.connectTimeout = null;
+  }
+
+  close(reason = "控制已暂停", state: DisconnectedState = {}): void {
+    const authFailed = state.authFailed || isAuthenticationError(reason);
+    reason = reason ? errorMessage(reason) : "";
+    this.clearConnectTimeout();
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     const socket = this.socket;
@@ -165,14 +183,17 @@ export class Controller extends EventTarget {
     this.ready = false;
     if (socket && socket.readyState <= WebSocket.OPEN) socket.close();
     for (const entry of this.pending.values()) {
-      entry.reject(new Error(`${reason}；未确认输入的执行结果可能不确定`));
+      entry.reject(reason
+        ? new Error(`${reason}；未确认输入的执行结果可能不确定`)
+        : new IntentionalCloseError("连接已关闭；未确认输入的执行结果可能不确定"));
     }
     this.pending.clear();
-    this.emit("state", { connected: false, reason });
+    this.emit("state", { connected: false, reason, ...state, authFailed });
   }
 
   suspend(): void {
+    if (!this.socket && !this.ready) return;
     if (this.ready) this.send("release").catch(() => {});
-    this.close("控制已暂停，恢复连接不会重放输入");
+    this.close("切换应用后已暂停控制，以免误触。重新连接即可继续，之前的输入不会重放。", { suspended: true });
   }
 }

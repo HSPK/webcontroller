@@ -1,6 +1,9 @@
 import { Touchpad } from "./touchpad";
+import type { TouchpadPreferences } from "./touchpad";
 import type { CommandKind, CommandValues, EmptyKind, Platform, PointerKind } from "./protocol";
+import { IntentionalCloseError } from "./transport";
 import type { Ack, Controller } from "./transport";
+import { errorMessage } from "./errors";
 import { buttons, element, setDisabled, setText } from "./view/dom";
 
 interface Options {
@@ -9,6 +12,7 @@ interface Options {
   changed: () => void;
   result: (message: string) => void;
   report: (error: unknown) => void;
+  preferences: () => TouchpadPreferences;
 }
 interface KeyPointer { key: number; button: HTMLButtonElement }
 interface MousePointer { mouse: number; button: HTMLButtonElement }
@@ -23,7 +27,7 @@ export class InputControls {
   private readonly mouseButtons = buttons("[data-mouse]");
   private readonly modifierButtons = buttons("[data-modifier]");
   private readonly release = element("release", HTMLButtonElement);
-  private readonly releaseLabel = element("release-label", HTMLElement);
+  private readonly releaseCount = element("release-count", HTMLElement);
   private readonly platformSelect = element("platform", HTMLSelectElement);
 
   constructor(private readonly controller: Controller, private readonly options: Options) {
@@ -60,25 +64,41 @@ export class InputControls {
     }
     this.mouseButtons.forEach((button) => this.bindMouse(button));
     element("mouse-double", HTMLButtonElement).addEventListener("click", () => {
-      if (!this.mouseHeld.size) this.sendPointer("click", [1, 2]).catch(options.report);
+      if (!this.mouseHeld.size) this.sendPointer("click", [1, 2]).catch(this.report);
     });
-    this.release.addEventListener("click", () => {
+    const releaseAll = () => {
       this.touchpads.forEach((pad) => pad.cancel(true));
       this.clearHeld();
       options.result("已请求释放所有按键");
       this.execute("release");
-    });
+    };
+    this.release.addEventListener("click", releaseAll);
+    element("input-release", HTMLButtonElement).addEventListener("click", releaseAll);
   }
 
   get heldCount(): number { return this.held.size + this.mouseHeld.size; }
+  get heldLabels(): string[] {
+    const mac = (this.platformSelect.value === "auto" ? this.options.platform() : this.platformSelect.value) === "macos";
+    const modifiers: Record<number, string> = {
+      224: "Ctrl", 225: "⇧", 226: mac ? "⌥" : "Alt", 227: mac ? "⌘" : "Win",
+      228: "右 Ctrl", 229: "右 ⇧", 230: mac ? "右 ⌥" : "右 Alt", 231: mac ? "右 ⌘" : "右 Win",
+    };
+    return [...this.held].map((key) => modifiers[key] || "按键")
+      .concat([...this.mouseHeld].map(() => "鼠标键"));
+  }
 
   attachTouchpad(node: HTMLElement, enabled = this.options.enabled, cancelled?: () => void): Touchpad {
     const pad = new Touchpad(node, {
       send: (kind, value) => this.sendPointer(kind, value),
       enabled,
       held: () => this.mouseHeld.size > 0,
-      error: (error) => { this.controller.suspend(); this.options.report(error); },
+      error: (error) => {
+        if (error instanceof IntentionalCloseError) return;
+        this.controller.close(errorMessage(error));
+        this.report(error);
+      },
       cancelled,
+      preferences: this.options.preferences,
     });
     this.touchpads.push(pad);
     return pad;
@@ -87,8 +107,10 @@ export class InputControls {
   setEnabled(enabled: boolean): void {
     this.allButtons.forEach((button) => setDisabled(button, !enabled));
     setDisabled(this.release, !this.controller.ready);
-    setText(this.releaseLabel, this.heldCount ? `释放 · ${this.heldCount}` : "释放");
+    setText(this.releaseCount, this.heldCount ? String(this.heldCount) : "");
+    this.releaseCount.hidden = this.heldCount === 0;
     this.release.classList.toggle("holding", this.heldCount > 0);
+    this.release.setAttribute("aria-label", this.heldCount ? `释放所有按键（已按住 ${this.heldCount} 个）` : "释放所有按键");
     this.touchpads.forEach((pad) => pad.element.setAttribute("aria-disabled", String(!pad.enabled())));
   }
 
@@ -126,8 +148,12 @@ export class InputControls {
   execute<K extends CommandKind>(kind: K, value: CommandValues[K]): Promise<Ack | void>;
   execute(kind: EmptyKind): Promise<Ack | void>;
   execute(kind: CommandKind, value?: CommandValues[CommandKind]): Promise<Ack | void> {
-    return this.controller.send(kind, value).catch(this.options.report);
+    return this.controller.send(kind, value).catch(this.report);
   }
+
+  private report = (error: unknown): void => {
+    if (!(error instanceof IntentionalCloseError)) this.options.report(error);
+  };
 
   private sendChord(keys: readonly number[]): void {
     if (this.heldCount) {
@@ -198,7 +224,6 @@ export class InputControls {
         target.setAttribute("aria-pressed", String(down));
       }
       this.execute(down ? "down" : "up", key);
-      this.options.result(this.held.size ? "修饰键已保持，发送文本前请点「释放」" : "手机键盘回车 = 草稿换行");
       this.options.changed();
     });
   }
@@ -211,16 +236,16 @@ export class InputControls {
       event.preventDefault();
       button.setPointerCapture(event.pointerId);
       this.mousePointers.set(event.pointerId, { mouse, button });
-      this.sendPointer("mouse-down", mouse).catch(this.options.report);
+      this.sendPointer("mouse-down", mouse).catch(this.report);
     });
     const release = (event: PointerEvent) => {
       if (!this.mousePointers.delete(event.pointerId)) return;
-      if (this.controller.ready) this.sendPointer("mouse-up", mouse).catch(this.options.report);
+      if (this.controller.ready) this.sendPointer("mouse-up", mouse).catch(this.report);
     };
     for (const kind of ["pointerup", "pointercancel", "lostpointercapture"] as const) button.addEventListener(kind, release);
     button.addEventListener("click", (event) => {
       if (event.detail === 0 && !button.disabled && !this.mouseHeld.size) {
-        this.sendPointer("click", [mouse, 1]).catch(this.options.report);
+        this.sendPointer("click", [mouse, 1]).catch(this.report);
       }
     });
   }

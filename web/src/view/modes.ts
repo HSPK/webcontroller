@@ -2,7 +2,7 @@ import type { KeyboardElements } from "../keyboard/render";
 import { buttons, element, setDisabled } from "./dom";
 
 export class Modes {
-  private readonly tabs = buttons("[data-mode]");
+  private readonly tabs = buttons("button[data-mode]");
   private readonly panels = [...document.querySelectorAll<HTMLElement>("[data-panel]")];
 
   constructor(keyboard: KeyboardElements, releasePointers: () => void, ready: () => boolean,
@@ -12,12 +12,14 @@ export class Modes {
       tab.addEventListener("click", () => {
         releasePointers();
         changed(tab.dataset.mode);
+        element("controls", HTMLElement).dataset.mode = tab.dataset.mode;
         if (tab.dataset.mode !== "input") text.blur();
         for (const target of this.tabs) {
           const active = target === tab;
           target.setAttribute("aria-selected", String(active));
           target.tabIndex = active ? 0 : -1;
         }
+        tab.scrollIntoView?.({ inline: "nearest", block: "nearest" });
         this.panels.forEach((panel) => { panel.hidden = panel.dataset.panel !== tab.dataset.mode; });
         if (tab.dataset.mode === "input" && ready()) text.focus({ preventScroll: true });
       });

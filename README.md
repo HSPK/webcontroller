@@ -150,6 +150,9 @@ Connection status and Settings on the left, modes in the center, **Release** on 
 | **TV remote** | A directional ring with OK, Back, Home, Menu, playback/navigation controls, and page buttons; side-by-side in compact layouts. |
 
 **Undo, Backspace, and Enter always target the computer**, not the local draft.
+These three independent buttons sit below a divider in the Text workspace; the
+Keyboard and Remote workspaces hide the redundant dock. Portrait Keyboard keeps
+Undo in its 40 px tool row.
 An emergency **Release** clears owned keys and mouse buttons. Shortcuts automatically
 choose Command on macOS or Control on Windows, with a manual override in Settings.
 
@@ -159,7 +162,8 @@ choose Command on macOS or Control on Windows, with a manual override in Setting
   <img src="docs/images/input-pointer.png" width="320" alt="Text draft beneath a transparent pointer surface, with the pointer switch selected">
 </p>
 
-Use the **文字 / 指针** switch below the draft. **文字** leaves caret placement,
+Use the **文字 / 指针** segmented switch below the draft (selecting the active side
+does nothing). **文字** leaves caret placement,
 selection, long-press, and draft scrolling to the browser. **指针** puts a transparent
 touchpad over the same area: move, tap, drag, or scroll with two fingers while the
 focused phone keyboard can keep typing into the draft underneath.
@@ -170,6 +174,22 @@ mode releases a drag and waits for its contacts to lift before exposing the edit
 IME composition can coexist with pointer gestures. During an explicit text submission,
 pointer input is blocked until the text and optional Enter finish; blocked gestures
 are not replayed afterward.
+An inline strip shows sending/confirmation states or names held keys with a quick
+release action. Extra editor padding is reserved only while the strip is visible;
+very short viewports keep compact text spacing. Pointer mode has a quiet corner badge and cool border; neither
+touchpad flashes across its whole surface when pressed.
+
+Settings includes the gesture guide, local-only pointer sensitivity (1.0× / 1.5× /
+2.2×), and natural/traditional scroll direction. A stationary 300 ms hold starts
+dragging. Its dialog scrolls independently on small screens; the app itself stays
+within one viewport. Forgetting a pairing requires confirmation.
+
+Connecting always shows a cancellable progress screen. Returning from another app
+pauses control quietly, with both Reconnect and Pair again available. Expired
+connection credentials are cleared automatically and return to pairing, preserving
+the draft. Connection failures are shown in Chinese; informational notices dismiss
+after three seconds, while warnings/errors remain dismissible by hand. A small
+header badge identifies dry-run sessions.
 
 ### TV-style remote
 
@@ -188,7 +208,7 @@ IR, HDMI-CEC, or a smart-TV API. Its keyboard mappings are:
 | Playback / backward / forward | Space / Left / Right |
 | Previous / next page | Page Up / Page Down |
 
-Ring directions and volume support hold-to-repeat and release when switching workspaces. Other
+Ring directions, volume, backward, and forward support hold-to-repeat and release when switching workspaces. Other
 remote controls send a single press/release immediately on touch-down, without
 repeating during a hold. Release held keys or mouse buttons before using them.
 Playback, navigation, and Menu behavior depend on the focused application;
@@ -483,6 +503,8 @@ npm run test:browser
 
 Network/browser checks use real WebSockets with temporary loopback-only **dry-run**
 processes and stop them afterward. They never inject input into the host desktop.
+Their pretest hooks rebuild the frontend and test binary so checks cannot silently
+exercise stale embedded assets; they never restart an existing controller service.
 Browser coverage includes Chromium/Android-like and WebKit/iPhone-like viewports.
 The macOS scroll regression inspects actual CoreGraphics event objects without
 posting them.

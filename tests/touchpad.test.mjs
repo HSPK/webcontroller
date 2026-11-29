@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Touchpad } from "./.generated/touchpad.js";
 
-function setup(t) {
+function setup(t, preferences) {
   let now = 0;
   t.mock.method(performance, "now", () => now);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -23,6 +23,7 @@ function setup(t) {
     enabled: () => true,
     held: () => false,
     error: (error) => errors.push(error.message),
+    preferences,
     send: (kind, value) => new Promise((resolve, reject) => {
       calls.push({ kind, value, time: now, resolve, reject });
     }),
@@ -111,4 +112,42 @@ test("a completed tap still surfaces its send failure after the finger is lifted
   calls[0].reject(new Error("tap failed"));
   await Promise.resolve();
   assert.deepEqual(errors, ["tap failed"]);
+});
+
+for (const duration of [299, 300, 325, 350]) {
+  test(`stationary lifts at ${duration} ms are clicks or a balanced drag, never dropped`, (t) => {
+    const { pad, calls, advance } = setup(t);
+    pad.down({ pointerId: 1, button: 0, clientX: 20, clientY: 20, preventDefault() {} }, false);
+    advance(duration);
+    pad.up({ pointerId: 1 });
+    assert.deepEqual(calls.map(({ kind }) => kind), duration < 300 ? ["click"] : ["mouse-down", "mouse-up"]);
+    assert.equal(pad.dragging, false);
+  });
+}
+
+test("a delayed hold timer still recognizes a stationary lift instead of dropping it", (t) => {
+  const { pad, calls } = setup(t);
+  pad.down({ pointerId: 1, button: 0, clientX: 20, clientY: 20, preventDefault() {} }, false);
+  t.mock.method(performance, "now", () => 325);
+  pad.up({ pointerId: 1 });
+  assert.deepEqual(calls.map(({ kind }) => kind), ["click"]);
+});
+
+test("local sensitivity and scroll direction affect motion without changing gesture recognition", (t) => {
+  const preferences = { sensitivity: 2.2, scrollDirection: "traditional" };
+  const { pad, calls, advance } = setup(t, () => preferences);
+  const contact = (pointerId, x, y = 20) => ({ pointerId, button: 0, clientX: x, clientY: y, preventDefault() {} });
+  pad.down(contact(1, 20), false);
+  pad.move(contact(1, 30));
+  pad.up({ pointerId: 1 });
+  assert.deepEqual(calls[0].value, [22, 0]);
+  advance(4);
+  pad.down(contact(1, 20), false);
+  pad.down(contact(2, 40), false);
+  pad.move(contact(1, 20, 40));
+  pad.move(contact(2, 40, 40));
+  pad.up({ pointerId: 1 });
+  pad.up({ pointerId: 2 });
+  assert.equal(calls.filter(({ kind }) => kind === "scroll").reduce((sum, { value }) => sum + value[1], 0), 20);
+  assert.equal(calls.some(({ kind }) => kind === "click"), false);
 });

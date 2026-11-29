@@ -36,7 +36,7 @@ test("authenticated control is exclusive, ordered, Unicode-safe and never replay
   const token = await pair(server);
   const invalid = new Peer(server.origin);
   t.after(() => invalid.close());
-  assert.equal((await invalid.open("invalid")).kind, "error");
+  assert.deepEqual(await invalid.open("invalid"), { kind: "error", error: "unauthorized" });
   const first = new Peer(server.origin);
   t.after(() => first.close());
   assert.equal((await first.open(token)).kind, "ready");
@@ -87,7 +87,7 @@ test("custom keys support repeated pairing and restart without preserving old se
   t.after(() => second.stop());
   const stale = new Peer(second.origin);
   t.after(() => stale.close());
-  assert.equal((await stale.open(token)).kind, "error");
+  assert.deepEqual(await stale.open(token), { kind: "error", error: "unauthorized" });
   const nextToken = await pair(second);
   assert.notEqual(nextToken, token);
   const next = new Peer(second.origin);

@@ -9,6 +9,7 @@ export default defineConfig({
   use: { trace: "retain-on-failure" },
   projects: [
     { name: "chromium-mobile", use: { ...devices["Pixel 7"], browserName: "chromium" } },
-    { name: "webkit-mobile", use: { ...devices["iPhone 13"], browserName: "webkit" } },
+    // WebKit retains its initial layout viewport during same-width height-only emulation resizes.
+    { name: "webkit-mobile", use: { ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, browserName: "webkit" } },
   ],
 });

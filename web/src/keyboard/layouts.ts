@@ -1,5 +1,5 @@
 export type Layer = "letters" | "symbols" | "functions";
-export type Key = readonly [label: string | null, usage: number | Layer, units?: number, shifted?: string];
+export type Key = readonly [label: string | null, usage: number | Layer | "undo", units?: number, shifted?: string];
 export type GridKey = readonly [label: string, usage: number, column: string | number, row: string | number];
 export const modifiers: readonly Key[] = [["Ctrl", 224], ["Shift", 225], ["Alt / ⌥", 226], ["Win / ⌘", 227]];
 const letters = (row: string): Key[] => Array.from(row, (label) => [label, label.charCodeAt(0) - 65 + 4]);
@@ -30,8 +30,8 @@ export const numpad: readonly GridKey[] = [
   ["0", 98, "1 / span 2", "5"], [".", 99, "3", "5"],
 ];
 export const mobileTools: readonly Key[] = [
-  ["Esc", 41, 1.5], ["Tab", 43, 1.5], ["Ctrl", 224, 1.75],
-  ["Alt", 226, 1.5], ["Win/⌘", 227, 2], ["Fn", "functions", 1.75],
+  ["Esc", 41, 1.25], ["Tab", 43, 1.25], ["Ctrl", 224, 1.5],
+  ["Alt", 226, 1.25], ["Win/⌘", 227, 1.75], ["撤销", "undo", 1.5], ["Fn", "functions", 1.5],
 ];
 const bottom = (label: string, layer: Layer): Key[] => [
   [label, layer, 1.5], [",", 54], ["空格", 44, 4], [".", 55], ["回车", 40, 2.5],

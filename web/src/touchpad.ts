@@ -16,15 +16,21 @@ interface Gesture {
   last: Point;
   suppressed: Delta;
 }
+export interface TouchpadPreferences {
+  sensitivity: number;
+  scrollDirection: "natural" | "traditional";
+}
 interface Options {
   send: PointerSender;
   enabled: () => boolean;
   held: () => boolean;
   error: (error: unknown) => void;
   cancelled?: () => void;
+  preferences?: () => TouchpadPreferences;
 }
 const MOTION_INTERVAL_MS = 4;
 const MAX_MOTION_IN_FLIGHT = 2;
+const HOLD_MS = 300;
 
 export class Touchpad {
   readonly element: HTMLElement;
@@ -33,6 +39,7 @@ export class Touchpad {
   readonly held: () => boolean;
   readonly error: (error: unknown) => void;
   readonly cancelled: (() => void) | undefined;
+  readonly preferences: () => TouchpadPreferences;
   points = new Map<number | string, Point>();
   pending: Delta = [0, 0];
   pendingKind: "move" | "scroll" | null = null;
@@ -45,13 +52,14 @@ export class Touchpad {
   gesture: Gesture | null = null;
   readonly touchEvents: boolean;
 
-  constructor(element: HTMLElement, { send, enabled, held, error, cancelled }: Options) {
+  constructor(element: HTMLElement, { send, enabled, held, error, cancelled, preferences }: Options) {
     this.element = element;
     this.send = send;
     this.enabled = enabled;
     this.held = held;
     this.error = error;
     this.cancelled = cancelled;
+    this.preferences = preferences || (() => ({ sensitivity: 1.5, scrollDirection: "natural" }));
     this.touchEvents = "ontouchstart" in window;
     element.addEventListener("contextmenu", (event) => event.preventDefault());
     for (const [type, handle] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"]] as const) {
@@ -68,7 +76,8 @@ export class Touchpad {
       if (!this.enabled() || event.ctrlKey) return;
       event.preventDefault();
       const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1;
-      this.queue("scroll", event.deltaX * scale, event.deltaY * scale);
+      const direction = this.preferences().scrollDirection === "natural" ? 1 : -1;
+      this.queue("scroll", event.deltaX * scale * direction, event.deltaY * scale * direction);
     }, { passive: false });
     for (const kind of ["pointercancel", "lostpointercapture"] as const) {
       element.addEventListener(kind, (event) => {
@@ -171,7 +180,7 @@ export class Touchpad {
           this.element.classList.add("dragging");
           this.dispatch("mouse-down", 1);
         }
-      }, 350);
+      }, HOLD_MS);
     } else {
       if (!this.gesture) throw new Error("触控板手势状态无效");
       this.flush();
@@ -216,7 +225,8 @@ export class Touchpad {
     this.gesture.suppressed[0] = 0;
     this.gesture.suppressed[1] = 0;
     const scroll = this.gesture.fingers === 2;
-    const scale = scroll ? -1 : 1.5;
+    const preferences = this.preferences();
+    const scale = scroll ? preferences.scrollDirection === "natural" ? -1 : 1 : preferences.sensitivity;
     this.queue(scroll ? "scroll" : "move", dx * scale, dy * scale);
   }
 
@@ -267,7 +277,9 @@ export class Touchpad {
     this.gesture.ending = true;
     if (this.points.size) return;
     if (this.dragging) this.dispatch("mouse-up", 1);
-    else if (!this.held() && this.gesture.distance < 5 && performance.now() - this.gesture.start < 300 && this.gesture.fingers <= 2) {
+    else if (!this.held() && this.gesture.distance < 5
+        && (performance.now() - this.gesture.start <= HOLD_MS || this.gesture.fingers === 1)
+        && this.gesture.fingers <= 2) {
       this.dispatch("click", [this.gesture.fingers === 2 ? 2 : 1, 1]);
     }
     this.reset();
