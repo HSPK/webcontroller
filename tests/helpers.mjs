@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
-import { encodeFrame } from "../web/protocol.mjs";
+import { encodeFrame } from "./.generated/protocol.js";
 
 export async function launch(args = [], { release = false, logLevel = "webcontroller=debug" } = {}) {
   const binary = new URL(`../target/${release ? "release" : "debug"}/webcontroller${process.platform === "win32" ? ".exe" : ""}`, import.meta.url);
@@ -19,7 +19,7 @@ export async function launch(args = [], { release = false, logLevel = "webcontro
   const wait = async () => {
     for (let i = 0; i < 200; i++) {
       if (child.exitCode !== null) throw new Error(`server exited: ${errors}`);
-      const match = output.match(/PAIR_URL=(http:\/\/127\.0\.0\.1:\d+\/#pair=[a-f0-9]+)/);
+      const match = output.match(/PAIR_URL=(http:\/\/127\.0\.0\.1:\d+\/#pair=\S+)/);
       if (match) {
         const pairingUrl = match[1];
         const origin = new URL(pairingUrl).origin;

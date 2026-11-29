@@ -25,7 +25,7 @@ One Rust binary on your computer. A browser on your phone. Nothing in between.
       <p><b>Made for your thumbs.</b><br>Touchpad above. Phone-sized keys below.</p>
     </td>
     <td align="center" valign="top" width="68%">
-      <img src="docs/images/landscape-keyboard.png" alt="Landscape controller with the complete staggered ANSI keyboard and a right-side mode rail" width="620">
+      <img src="docs/images/landscape-keyboard.png" alt="Landscape controller with the complete staggered ANSI keyboard and a compact top header" width="620">
       <p><b>Rotate for the whole keyboard.</b><br>Physical rows, function keys, and properly proportioned modifiers.</p>
       <br>
       <p>Compose text with your phone's native input method.<br>Move, scroll, click, and drag without switching devices.<br>Keep Enter, Backspace, and Undo within reach.</p>
@@ -49,7 +49,7 @@ One Rust binary on your computer. A browser on your phone. Nothing in between.
 | **Your own input method** | Compose locally with the phone's keyboard and IME, then commit Unicode text explicitly. |
 | **Low overhead** | Immediate first motion, 4 ms micro-batching, binary commands, and a dedicated native input thread. |
 | **Predictable recovery** | Exclusive ownership, an independent input lease, explicit errors, and no reconnect replay. |
-| **A small footprint** | HTML, CSS, and ES modules embedded in one Rust binary. Node.js is only for development. |
+| **A small footprint** | Static HTML, one compiled JS bundle, and CSS embedded in one Rust binary. Node.js is only for development. |
 
 ## Quick start
 
@@ -89,10 +89,26 @@ back to simulated input.
 ./target/release/webcontroller --host 192.168.1.20 --port 8787 --no-qr
 ```
 
+For a fixed, reusable pairing key:
+
+```sh
+./target/release/webcontroller --key 'replace-with-a-long-random-key'
+```
+
+`--key` accepts 16–256 UTF-8 bytes without whitespace, in direct mode or after
+the `server` subcommand. Scan the printed link or enter the key in the phone's
+pairing field. Custom-key links are reusable and do not expire; restarting with
+the same key lets you pair again. Existing session credentials still expire on
+restart. Omit `--key` to retain five-minute, single-use random pairing.
+
+Use a long, randomly generated key. It is visible in process arguments and the
+printed pairing link/QR code. Keep these private, and change `--key` to revoke
+old custom-key links. Pairing attempts remain rate-limited.
+
 The QR code uses the first detected non-loopback IPv4 interface. If that is a VPN
 or virtual adapter, open the printed pairing link for the actual Wi-Fi address instead.
 
-Pairing links expire after **five minutes** and are **single-use**. A fragment-based
+By default, pairing links expire after **five minutes** and are **single-use**. A fragment-based
 ticket is exchanged for a credential held in the tab's `sessionStorage`; the fragment
 is then removed from browser history. Credentials are not placed in HTTP request URLs
 or WebSocket query strings. If session storage is unavailable, the UI warns that
@@ -110,11 +126,12 @@ cannot guarantee delivery of release events to the OS.
 
 ## The controls
 
-One floating bar. Six workspaces. No nested mode tabs.
+One compact header. Six workspaces. No nested mode tabs.
+Connection status and Settings on the left, modes in the center, **Release** on the right.
 
 | Workspace | Interaction |
 | :--- | :--- |
-| **Text** | Compose a local draft; **Send** commits it, **Send and Enter** waits for its ACK before requesting Enter. |
+| **Text** | Switch the same surface between native text editing and a transparent touchpad; **Send** commits the draft, **Send and Enter** waits for its ACK before requesting Enter. |
 | **Keyboard** | Large QWERTY keys in portrait, `123` for symbols, `Fn` for functions/navigation; full ANSI in landscape. |
 | **Numeric** | Navigation cluster and numpad, with double-height Plus/Enter and double-width zero. |
 | **Touchpad** | Relative movement, clicks, two-finger scrolling, and dragging. |
@@ -124,6 +141,24 @@ One floating bar. Six workspaces. No nested mode tabs.
 **Undo, Backspace, and Enter always target the computer**, not the local draft.
 An emergency **Release** clears owned keys and mouse buttons. Shortcuts automatically
 choose Command on macOS or Control on Windows, with a manual override in Settings.
+
+### One surface, two purposes
+
+<p align="center">
+  <img src="docs/images/input-pointer.png" width="320" alt="Text draft beneath a transparent pointer surface, with the pointer switch selected">
+</p>
+
+Use the **文字 / 指针** switch below the draft. **文字** leaves caret placement,
+selection, long-press, and draft scrolling to the browser. **指针** puts a transparent
+touchpad over the same area: move, tap, drag, or scroll with two fingers while the
+focused phone keyboard can keep typing into the draft underneath.
+
+Switching never submits or clears text and does not blur or refocus the editor.
+An existing editing gesture finishes before the touchpad activates; leaving pointer
+mode releases a drag and waits for its contacts to lift before exposing the editor.
+IME composition can coexist with pointer gestures. During an explicit text submission,
+pointer input is blocked until the text and optional Enter finish; blocked gestures
+are not replayed afterward.
 
 ### TV-style remote
 
@@ -136,16 +171,21 @@ IR, HDMI-CEC, or a smart-TV API. Its keyboard mappings are:
 
 | Control | Computer key |
 | :--- | :--- |
-| Directional ring / OK | Arrow keys / Enter |
+| Ring up / down / OK | Up / Down / Enter |
+| Ring left / right | System volume down / up |
 | Back / Home / Menu | Esc / Home / Application (Menu) |
 | Playback / backward / forward | Space / Left / Right |
 | Previous / next page | Page Up / Page Down |
 
-Directions support hold-to-repeat and release when switching workspaces. Other
+Ring directions and volume support hold-to-repeat and release when switching workspaces. Other
 remote controls send a single press/release immediately on touch-down, without
 repeating during a hold. Release held keys or mouse buttons before using them.
 Playback, navigation, and Menu behavior depend on the focused application;
-these are not global media keys or a TV home-screen command.
+these are not global playback media keys or a TV home-screen command.
+Ring left/right use native system volume keys (macOS system-defined media events,
+Windows volume virtual keys), not the focused app's left/right arrows. HDMI,
+digital, or external audio devices with fixed output volume may require adjustment
+on the audio device itself.
 
 ### Touchpad gestures
 
@@ -176,7 +216,7 @@ the remote computer. Pressing the surface does not highlight the whole region.
 
 The workspace stays within one screen. Only a long text draft scrolls.
 In portrait, the keyboard sits below the touchpad; in landscape at least 600 px
-wide, the floating bar becomes a right-hand rail and the full keyboard takes over.
+wide, the full keyboard takes over. The compact header stays at the top in both orientations.
 At reduced heights, the embedded touchpad is hidden to keep keys usable.
 
 Sending text keeps the input field focused. Dismissing the phone keyboard does
@@ -412,14 +452,19 @@ This is an **experimental controller**, not a full remote-desktop product.
 
 ## Development
 
-**Node.js 22+ is only needed for development checks.**
+**Node.js 22+ is only needed to change/build the frontend and run development checks.**
+The committed `web/dist/` assets keep normal `cargo build --release` independent
+of Node.js. Frontend source uses strict TypeScript and native DOM APIs, with no
+framework runtime, virtual DOM, or CDN.
 
 ```sh
+npm ci
+npm run build
+npm run check:assets
 cargo fmt --all -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build
-npm ci
 npx playwright install chromium webkit
 npm test
 npm run test:browser
@@ -437,11 +482,32 @@ at startup: **do not publish terminal output containing live pairing credentials
 | Directory | Contents |
 | :--- | :--- |
 | [`src/`](src) | Server, relay daemon, binary protocol, native input executor/backends |
-| [`web/`](web) | Embedded browser controller; no frontend build step |
+| [`web/src/`](web/src) | Typed browser source; `app.ts` only composes feature modules |
+| [`web/dist/`](web/dist) | Committed, minified JS/CSS embedded by Rust; do not edit manually |
+| [`scripts/`](scripts) | esbuild production and isolated test-module builds |
 | [`tests/`](tests) | Protocol/network checks, mobile browser coverage, performance benchmark |
 
-> Web assets are embedded at compile time. After changing them, rebuild and
-> manually restart the computer process; refreshing an old running binary is not enough.
+Frontend responsibilities are separated without a shared reactive store:
+
+| Module | Ownership |
+| :--- | :--- |
+| `protocol.ts` / `transport.ts` | Command types, binary encoding, WebSocket sequencing, ACKs and backpressure; no DOM dependencies |
+| `touchpad.ts` | Gesture recognition, motion batching and ACK-driven scheduling |
+| `input.ts` | Held keys/buttons, input bindings and release barriers |
+| `keyboard/` | Typed layout data and one-time DOM construction |
+| `text.ts` / `pairing.ts` | Draft/IME submission and pairing-credential lifecycle |
+| `view/` | Mode switching, viewport sizing, notices, connection/status display |
+
+`npm run build` type-checks and creates the self-contained production bundle and
+minified CSS. Include generated `web/dist/` assets with source changes;
+`npm run check:assets` rejects stale outputs. No Node process runs in production.
+Node tests compile the same protocol/gesture sources into ignored
+`tests/.generated/` modules; browser tests exercise the bundled client embedded
+in the Rust fixture, not a separate development implementation.
+
+> Web assets are embedded at compile time. After changing TypeScript or CSS,
+> run `npm run build`, rebuild Rust, and manually restart the computer process;
+> refreshing an old running binary is not enough.
 
 ---
 

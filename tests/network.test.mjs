@@ -2,17 +2,27 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { launch, localArgs, pair, Peer, stop } from "./helpers.mjs";
 
 test("LAN server pairs once, enforces origins, and serves the complete offline client", async (t) => {
   const server = await launch(localArgs);
   t.after(() => server.stop());
-  for (const path of ["/", "/app.mjs", "/protocol.mjs", "/transport.mjs", "/touchpad.mjs", "/style.css"]) {
+  for (const path of ["/", "/app.js", "/style.css"]) {
     const response = await fetch(server.origin + path);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.ok(response.headers.get("content-security-policy").includes("frame-ancestors 'none'"));
+  }
+  const html = await (await fetch(server.origin)).text();
+  assert.match(html, /<script type="module" src="\/app\.js"><\/script>/);
+  for (const [path, file] of [["/app.js", "app.js"], ["/style.css", "style.css"]]) {
+    const embedded = await (await fetch(server.origin + path)).text();
+    assert.equal(embedded, await readFile(new URL(`../web/dist/${file}`, import.meta.url), "utf8"));
+  }
+  for (const path of ["/app.mjs", "/protocol.mjs", "/transport.mjs", "/touchpad.mjs"]) {
+    assert.equal((await fetch(server.origin + path)).status, 404);
   }
   assert.equal((await fetch(server.origin, { headers: { origin: "https://evil.example" } })).status, 403);
   const token = await pair(server);
@@ -34,6 +44,12 @@ test("authenticated control is exclusive, ordered, Unicode-safe and never replay
   t.after(() => busy.close());
   assert.match((await busy.open(token)).error, /another controller/);
   assert.equal((await first.command("chord", [0xe3, 6])).ok, true);
+  for (const key of [0x80, 0x81]) {
+    assert.equal((await first.command("down", key)).ok, true);
+    assert.equal((await first.command("up", key)).ok, true);
+    assert.match(server.errors(), new RegExp(`key=${key} down=true`));
+    assert.match(server.errors(), new RegExp(`key=${key} down=false`));
+  }
   assert.equal((await first.command("text", "你好 👋")).ok, true);
   assert.equal((await first.command("down", 0xe0)).ok, true);
   const failed = await first.command("text", "must not inject with Ctrl held");
@@ -45,6 +61,39 @@ test("authenticated control is exclusive, ordered, Unicode-safe and never replay
   assert.equal((await resumed.open(token)).kind, "ready");
   assert.equal((await resumed.command("text", "new session")).ok, true);
   assert.match(server.errors(), /key=224 down=false/);
+});
+
+test("custom keys support repeated pairing and restart without preserving old session credentials", async (t) => {
+  const key = "test-key:&+#=中文-123456";
+  const first = await launch([...localArgs, "--key", key]);
+  t.after(() => first.stop());
+  assert.equal(new URLSearchParams(new URL(first.pairingUrl).hash.slice(1)).get("pair"), key);
+  const rejected = await fetch(first.origin + "/api/pair", {
+    method: "POST",
+    headers: { origin: first.origin, "content-type": "application/json" },
+    body: JSON.stringify({ ticket: key + "-wrong" }),
+  });
+  assert.equal(rejected.status, 401);
+  const token = await pair(first);
+  assert.equal(await pair(first), token);
+  const peer = new Peer(first.origin);
+  t.after(() => peer.close());
+  assert.equal((await peer.open(token)).kind, "ready");
+  assert.equal(await pair(first), token);
+  assert.equal((await peer.command("heartbeat")).ok, true);
+  await peer.close();
+  await first.stop();
+  const second = await launch([...localArgs, "--key", key]);
+  t.after(() => second.stop());
+  const stale = new Peer(second.origin);
+  t.after(() => stale.close());
+  assert.equal((await stale.open(token)).kind, "error");
+  const nextToken = await pair(second);
+  assert.notEqual(nextToken, token);
+  const next = new Peer(second.origin);
+  t.after(() => next.close());
+  assert.equal((await next.open(nextToken)).kind, "ready");
+  assert.equal((await next.command("text", "paired again")).ok, true);
 });
 
 test("lease expiry releases held keys even when transport pings continue", async (t) => {

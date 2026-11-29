@@ -43,6 +43,37 @@ test.afterEach(async () => {
 
 const sent = () => wire.filter((entry) => entry.direction === "send" && entry.opcode !== 5);
 
+test("custom startup key can be entered directly in the pairing field", async ({ page }) => {
+  const key = "browser-test-key-123456";
+  const custom = await launch([...localArgs, "--key", key]);
+  try {
+    await page.goto(custom.origin);
+    await page.locator("#pair-link").fill(key);
+    await page.locator("#pair-button").click();
+    await expect(page.locator("#status")).toHaveText("已连接电脑");
+    await page.locator("#text").fill("自定义密钥");
+    await page.locator("#send-text").tap();
+    await expect(page.locator("#text")).toHaveValue("");
+  } finally {
+    await page.goto("about:blank");
+    await custom.stop();
+  }
+});
+
+async function touchSnapshot(page, selector, type, points, changed = points) {
+  return page.locator(selector).evaluate((element, { type, points, changed }) => {
+    const rect = element.getBoundingClientRect();
+    const contacts = (points) => points.map(([identifier, x, y]) => ({
+      identifier, target: element, clientX: rect.left + x, clientY: rect.top + y,
+    }));
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(event, {
+      touches: { value: contacts(points) }, changedTouches: { value: contacts(changed) },
+    });
+    return element.dispatchEvent(event);
+  }, { type, points, changed });
+}
+
 async function assertFits(page) {
   const layout = await page.evaluate(() => {
     const top = window.visualViewport?.offsetTop || 0;
@@ -108,18 +139,18 @@ test("phone UI is one screen in portrait, landscape and reduced keyboard space",
   }
 });
 
-test("one floating bar controls every mode and leaves most space for input in both orientations", async ({ page }) => {
+test("one compact header controls every mode above the workspace in both orientations", async ({ page }) => {
   await expect(page.getByRole("tablist")).toHaveCount(1);
-  await expect(page.locator(".float-bar [role=tab]")).toHaveCount(6);
+  await expect(page.locator(".controller-header [role=tab]")).toHaveCount(6);
   for (const size of [{ width: 390, height: 844 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(size);
     await page.locator("#tab-input").click();
     const text = await page.locator("#text").boundingBox();
     const controls = await page.locator("#controls").boundingBox();
-    const bar = await page.locator(".float-bar").boundingBox();
-    expect(text.height / size.height).toBeGreaterThan(size.width > size.height ? 0.6 : 0.7);
-    if (size.width > size.height) expect(bar.x).toBeGreaterThanOrEqual(controls.x + controls.width);
-    else expect(bar.y).toBeGreaterThanOrEqual(controls.y + controls.height);
+    const bar = await page.locator(".controller-header").boundingBox();
+    expect(text.height / size.height).toBeGreaterThan(size.width > size.height ? 0.5 : 0.7);
+    expect(bar.y + bar.height).toBeLessThanOrEqual(controls.y);
+    expect(bar.height).toBeLessThanOrEqual(48);
     await assertFits(page);
   }
   await page.locator("#tab-aux").click();
@@ -128,6 +159,178 @@ test("one floating bar controls every mode and leaves most space for input in bo
   await expect(page.locator("#tab-aux")).toHaveAttribute("aria-selected", "true");
   await page.locator("#tab-aux").press("ArrowRight");
   await expect(page.locator("#tab-touchpad")).toHaveAttribute("aria-selected", "true");
+});
+
+test("shared input surface preserves native editing, selection and focus while switching", async ({ page }) => {
+  const text = page.locator("#text");
+  await text.fill("abcdef");
+  await text.evaluate((element) => element.setSelectionRange(2, 5));
+  await expect(page.locator("#input-touchpad")).toBeHidden();
+  expect(await touchSnapshot(page, "#text", "touchstart", [[31, 40, 60]])).toBe(true);
+  expect(await touchSnapshot(page, "#text", "touchend", [], [[31, 40, 60]])).toBe(true);
+  await page.locator("#surface-toggle").tap();
+  await expect(page.locator("#input-touchpad")).toBeVisible();
+  await expect(text).toBeFocused();
+  expect(await text.evaluate((element) => [element.selectionStart, element.selectionEnd])).toEqual([2, 5]);
+  await page.keyboard.type("!");
+  await expect(text).toHaveValue("ab!f");
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 70, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchmove", [[1, 100, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[1, 100, 90]]);
+  await expect.poll(() => sent().filter((entry) => entry.opcode === 7).reduce((sum, entry) => sum + entry.delta[0], 0)).toBe(45);
+  await expect(text).toBeFocused();
+  await expect(text).toHaveValue("ab!f");
+  await page.locator("#surface-toggle").tap();
+  await expect(page.locator("#input-touchpad")).toBeHidden();
+  await text.press("ArrowLeft");
+  expect(await text.evaluate((element) => element.selectionStart)).toBe(2);
+  expect(sent().every((entry) => entry.opcode === 7)).toBe(true);
+});
+
+test("shared pointer mode scrolls during IME composition without submitting the draft", async ({ page }) => {
+  const text = page.locator("#text");
+  await text.fill("中文草稿");
+  await text.dispatchEvent("compositionstart");
+  await expect(page.locator("#send-text")).toBeDisabled();
+  await page.locator("#surface-toggle").tap();
+  await expect(page.locator("#input-touchpad")).toHaveAttribute("aria-disabled", "false");
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 50, 80], [2, 110, 80]]);
+  await touchSnapshot(page, "#input-touchpad", "touchmove", [[1, 50, 50], [2, 110, 50]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[1, 50, 50], [2, 110, 50]]);
+  await expect.poll(() => sent().filter((entry) => entry.opcode === 10).reduce((sum, entry) => sum + entry.delta[1], 0)).toBe(30);
+  expect(sent().every((entry) => entry.opcode === 10)).toBe(true);
+  await expect(text).toBeFocused();
+  await expect(text).toHaveValue("中文草稿");
+  await text.dispatchEvent("compositionend");
+  await expect(page.locator("#send-text")).toBeEnabled();
+});
+
+test("switching to pointer mode waits for an existing native editing gesture to end", async ({ page }) => {
+  await page.locator("#text").fill("编辑中的草稿");
+  await touchSnapshot(page, "#text", "touchstart", [[1, 60, 60]]);
+  await page.locator("#surface-toggle").tap();
+  await expect(page.locator("#surface-toggle")).toHaveAttribute("aria-checked", "true");
+  await expect(page.locator("#input-touchpad")).toBeHidden();
+  expect(await touchSnapshot(page, "#text", "touchmove", [[1, 90, 60]])).toBe(true);
+  expect(sent()).toHaveLength(0);
+  await touchSnapshot(page, "#text", "touchend", [], [[1, 90, 60]]);
+  await expect(page.locator("#input-touchpad")).toBeVisible();
+  await expect(page.locator("#text")).toHaveValue("编辑中的草稿");
+});
+
+test("native editing contacts released outside the editor do not block pointer mode", async ({ page }) => {
+  await page.locator("#text").fill("原生编辑");
+  const text = await page.locator("#text").boundingBox();
+  await page.mouse.move(text.x + 60, text.y + 60);
+  await page.mouse.down();
+  await page.mouse.move(10, 10);
+  await page.mouse.up();
+  await page.locator("#surface-toggle").click();
+  await expect(page.locator("#input-touchpad")).toBeVisible();
+  expect(sent()).toHaveLength(0);
+});
+
+test("leaving shared pointer mode releases dragging before exposing native editing", async ({ page }) => {
+  await page.locator("#text").fill("保留这段文字");
+  await page.locator("#surface-toggle").click();
+  const layer = page.locator("#input-touchpad");
+  const appearance = () => layer.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return [style.backgroundColor, style.backgroundImage, style.boxShadow];
+  });
+  const initial = await appearance();
+  const rect = await layer.boundingBox();
+  await page.mouse.move(rect.x + 80, rect.y + 80);
+  await page.mouse.down();
+  await expect(layer).toHaveClass(/dragging/);
+  expect(await appearance()).toEqual(initial);
+  await page.mouse.move(rect.x + 110, rect.y + 80);
+  await page.locator("#surface-toggle").press("Enter");
+  await expect.poll(() => sent().at(-1)).toMatchObject({ opcode: 9, mouse: 1 });
+  await expect(layer).toBeVisible();
+  await page.mouse.up();
+  await expect(layer).toBeHidden();
+  expect(sent().some((entry) => entry.opcode === 11)).toBe(false);
+  await expect(page.locator("#text")).toHaveValue("保留这段文字");
+  await page.locator("#surface-toggle").click();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(layer).toBeHidden();
+  await expect(page.locator("#surface-toggle")).toHaveAttribute("aria-checked", "false");
+  await expect(page.locator("#status")).toHaveText("已连接电脑");
+});
+
+test("shared pointer clicks cannot interrupt an in-flight text and Enter transaction", async ({ page }) => {
+  let textAck;
+  let enterAck;
+  const commands = [];
+  await page.routeWebSocket("**/ws/control", (socket) => {
+    socket.onMessage((message) => {
+      if (typeof message === "string") {
+        socket.send(JSON.stringify({ kind: "ready", platform: "macos", dry_run: true }));
+        return;
+      }
+      const frame = Buffer.from(message);
+      if (frame[1] !== 5) commands.push(frame[1]);
+      const ack = () => socket.send(JSON.stringify({ kind: "ack", sequence: frame.readUInt32LE(2), ok: true }));
+      if (frame[1] === 3) textAck = ack;
+      else if (frame[1] === 6) enterAck = ack;
+      else ack();
+    });
+  });
+  await page.reload();
+  await expect(page.locator("#status")).toHaveText("已连接电脑");
+  wire = [];
+  await page.locator("#text").fill("一次提交");
+  await page.locator("#surface-toggle").tap();
+  await page.locator("#send-enter").tap();
+  await expect.poll(() => typeof textAck).toBe("function");
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 70, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[1, 70, 90]]);
+  textAck();
+  await expect.poll(() => typeof enterAck).toBe("function");
+  await expect(page.locator("#input-touchpad")).toHaveAttribute("aria-disabled", "true");
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[2, 70, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[2, 70, 90]]);
+  enterAck();
+  await expect(page.locator("#input-result")).toHaveText("已发送文本并回车");
+  expect(commands).toEqual([3, 6]);
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[3, 70, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[3, 70, 90]]);
+  await expect.poll(() => commands.at(-1)).toBe(11);
+});
+
+test("shared pointer cancellation keeps old contacts from becoming a new gesture", async ({ page }) => {
+  await page.locator("#text").fill("继续输入");
+  await page.locator("#surface-toggle").tap();
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 70, 90]]);
+  await expect.poll(() => sent().at(-1)?.opcode).toBe(8);
+  await page.locator("#text").dispatchEvent("compositionstart");
+  await expect.poll(() => sent().at(-1)?.opcode).toBe(9);
+  const before = sent().length;
+  await touchSnapshot(page, "#input-touchpad", "touchmove", [[1, 110, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 110, 90], [2, 160, 90]], [[2, 160, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchmove", [[1, 110, 50], [2, 160, 50]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[1, 110, 50], [2, 160, 50]]);
+  expect(sent()).toHaveLength(before);
+  await expect(page.locator("#input-touchpad")).toHaveAttribute("aria-disabled", "false");
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[3, 70, 90]]);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[3, 70, 90]]);
+  await expect.poll(() => sent().at(-1)?.opcode).toBe(11);
+  await page.locator("#text").dispatchEvent("compositionend");
+  await expect(page.locator("#text")).toHaveValue("继续输入");
+});
+
+test("leaving the input workspace releases its shared drag and restores text mode", async ({ page }) => {
+  await page.locator("#surface-toggle").tap();
+  await touchSnapshot(page, "#input-touchpad", "touchstart", [[1, 70, 90]]);
+  await expect.poll(() => sent().at(-1)?.opcode).toBe(8);
+  await page.locator("#tab-remote").tap();
+  await expect.poll(() => sent().at(-1)?.opcode).toBe(9);
+  await touchSnapshot(page, "#input-touchpad", "touchend", [], [[1, 70, 90]]);
+  await page.locator("#tab-input").tap();
+  await expect(page.locator("#surface-toggle")).toHaveAttribute("aria-checked", "false");
+  await expect(page.locator("#input-touchpad")).toBeHidden();
+  expect(sent().some((entry) => entry.opcode === 11)).toBe(false);
 });
 
 test("TV remote sends one atomic action per tap and respects held modifiers", async ({ page }) => {
@@ -163,7 +366,7 @@ test("TV remote playback does not repeat while held and directions release on mo
   await page.mouse.up();
   expect(sent()).toHaveLength(1);
   const ring = await page.locator(".remote-dpad").boundingBox();
-  for (const [key, x, y] of [[82, 0.28, 0.16], [80, 0.16, 0.72], [81, 0.72, 0.84], [79, 0.84, 0.28]]) {
+  for (const [key, x, y] of [[82, 0.28, 0.16], [129, 0.16, 0.72], [81, 0.72, 0.84], [128, 0.84, 0.28]]) {
     await page.mouse.move(ring.x + ring.width * x, ring.y + ring.height * y);
     await page.mouse.down();
     await expect.poll(() => sent().at(-1)).toMatchObject({ opcode: 1, keys: [key] });
@@ -180,6 +383,44 @@ test("TV remote playback does not repeat while held and directions release on mo
   await page.mouse.up();
   await expect(page.locator("#release")).toHaveText("释放");
   await expect(page.locator("#status")).toHaveText("已连接电脑");
+});
+
+test("TV remote volume buttons release on mode changes without sending horizontal arrows", async ({ page }) => {
+  for (const [name, key, x] of [["音量减", 129, 0.16], ["音量加", 128, 0.84]]) {
+    await page.locator("#tab-remote").click();
+    await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+    const ring = await page.locator(".remote-dpad").boundingBox();
+    const before = sent().length;
+    await page.mouse.move(ring.x + ring.width * x, ring.y + ring.height * 0.5);
+    await page.mouse.down();
+    await expect.poll(() => sent().at(-1)).toMatchObject({ opcode: 1, keys: [key] });
+    await page.locator("#tab-input").press("Enter");
+    await expect.poll(() => sent().at(-1)).toMatchObject({ opcode: 2, keys: [key] });
+    await page.mouse.up();
+    expect(sent().slice(before).map((entry) => entry.keys)).toEqual([[key], [key]]);
+  }
+});
+
+test("empty stored credentials keep pairing reachable after page suspension", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("nearby-token", ""));
+  await page.goto(server.origin);
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  await expect(page.locator("#pairing")).toBeVisible();
+  await expect(page.locator("#resume")).toBeHidden();
+  await page.locator("#settings-open").click();
+  await expect(page.locator("#forget")).toBeHidden();
+});
+
+test("malformed ready messages never enable controls or send input", async ({ page }) => {
+  await page.routeWebSocket("**/ws/control", (socket) => {
+    socket.onMessage(() => socket.send(JSON.stringify({ kind: "ready", platform: "macos", dry_run: "yes" })));
+  });
+  await page.reload();
+  wire = [];
+  await expect(page.locator("#notice-text")).toHaveText("收到无效的连接响应");
+  await expect(page.locator("#controls")).toBeHidden();
+  await expect(page.locator("#resume")).toBeVisible();
+  expect(sent()).toHaveLength(0);
 });
 
 test("the status dot distinguishes stable, slow, poor and disconnected connections", async ({ page }) => {
@@ -306,6 +547,17 @@ for (const action of ["send-text", "send-enter"]) {
 }
 
 test("remote undo, backspace and Enter do not dismiss typing or modify the local draft", async ({ page }) => {
+  const buttons = await page.locator(".action-dock button").evaluateAll((elements) => elements.map((element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return { left: rect.left, right: rect.right, border: parseFloat(style.borderLeftWidth), background: style.backgroundImage !== "none" || style.backgroundColor !== "rgba(0, 0, 0, 0)" };
+  }));
+  expect(buttons).toHaveLength(3);
+  for (const [index, button] of buttons.entries()) {
+    expect(button.border).toBeGreaterThan(0);
+    expect(button.background).toBe(true);
+    if (index) expect(button.left - buttons[index - 1].right).toBeGreaterThanOrEqual(6);
+  }
   const textarea = page.locator("#text");
   await textarea.fill("尚未发送的草稿");
   await page.getByRole("button", { name: "电脑撤销", exact: true }).tap();
@@ -402,10 +654,11 @@ test("sticky modifiers, pointer cancellation and emergency release remain synchr
   await expect(page.locator("#status")).toHaveText("已连接电脑");
 });
 
-test("hiding the phone keyboard and window blur preserve the connection and draft", async ({ page }) => {
+test("native keyboard dismissal and window blur preserve the connection and draft", async ({ page }) => {
   const textarea = page.locator("#text");
   await textarea.fill("收起后继续发送");
-  await page.locator("#hide-keyboard").tap();
+  await expect(page.locator(".send-actions button")).toHaveCount(3);
+  await textarea.evaluate((element) => element.blur());
   await expect(textarea).not.toBeFocused();
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await expect.poll(() => sent().some((entry) => entry.opcode === 4)).toBe(true);

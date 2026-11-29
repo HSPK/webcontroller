@@ -3,12 +3,19 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && node scripts/build-web.mjs",
+    "check:assets": "node scripts/build-web.mjs --check",
+    "pretest": "node scripts/build-web.mjs --tests",
     "test": "node --test tests/*.test.mjs",
+    "pretest:browser": "node scripts/build-web.mjs --tests",
     "test:browser": "playwright test",
-    "bench": "cargo build --release --quiet && node tests/performance.mjs"
+    "bench": "npm run build && node scripts/build-web.mjs --tests && cargo build --release --quiet && node tests/performance.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.56.1",
+    "esbuild": "^0.27.0",
+    "typescript": "^5.9.3",
     "ws": "^8.18.3"
   }
 }

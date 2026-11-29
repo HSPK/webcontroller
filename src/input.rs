@@ -349,6 +349,26 @@ mod tests {
     }
 
     #[test]
+    fn volume_hold_repeats_until_release_or_lease_expiry() {
+        let now = Instant::now();
+        let mut engine = Engine::new(Recording::default());
+        engine.apply(Command::Down(0x80), now).unwrap();
+        engine.tick(now + REPEAT_DELAY).unwrap();
+        assert_eq!(engine.adapter.events, [(0x80, true, 0), (0x80, true, 0)]);
+        engine.apply(Command::Up(0x80), now + REPEAT_DELAY).unwrap();
+        engine.tick(now + REPEAT_DELAY + REPEAT_INTERVAL).unwrap();
+        assert_eq!(engine.adapter.events.last(), Some(&(0x80, false, 0)));
+        assert_eq!(engine.adapter.events.len(), 3);
+        engine
+            .apply(Command::Down(0x81), now + REPEAT_DELAY)
+            .unwrap();
+        engine.tick(now + REPEAT_DELAY + LEASE).unwrap();
+        assert_eq!(engine.adapter.events.last(), Some(&(0x81, false, 0)));
+        assert!(engine.held.is_empty());
+        assert!(engine.repeat.is_none());
+    }
+
+    #[test]
     fn watchdog_releases_keys_and_stops_repeating() {
         let now = Instant::now();
         let mut engine = Engine::new(Recording::default());

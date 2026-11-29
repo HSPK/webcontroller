@@ -1,32 +1,66 @@
+import type { CommandValues, Delta, PointerKind, PointerSender } from "./protocol";
+
+interface Point { x: number; y: number }
+interface Contact {
+  pointerId: number | string;
+  button: number;
+  clientX: number;
+  clientY: number;
+  preventDefault(): void;
+}
+interface Gesture {
+  start: number;
+  fingers: number;
+  distance: number;
+  ending: boolean;
+  last: Point;
+  suppressed: Delta;
+}
+interface Options {
+  send: PointerSender;
+  enabled: () => boolean;
+  held: () => boolean;
+  error: (error: unknown) => void;
+  cancelled?: () => void;
+}
 const MOTION_INTERVAL_MS = 4;
 const MAX_MOTION_IN_FLIGHT = 2;
 
 export class Touchpad {
-  constructor(element, { send, enabled, held, error }) {
+  readonly element: HTMLElement;
+  readonly send: PointerSender;
+  readonly enabled: () => boolean;
+  readonly held: () => boolean;
+  readonly error: (error: unknown) => void;
+  readonly cancelled: (() => void) | undefined;
+  points = new Map<number | string, Point>();
+  pending: Delta = [0, 0];
+  pendingKind: "move" | "scroll" | null = null;
+  flushTimer: ReturnType<typeof setTimeout> | null = null;
+  lastSent = -Infinity;
+  motionInFlight = 0;
+  generation = 0;
+  timer: ReturnType<typeof setTimeout> | null = null;
+  dragging = false;
+  gesture: Gesture | null = null;
+  readonly touchEvents: boolean;
+
+  constructor(element: HTMLElement, { send, enabled, held, error, cancelled }: Options) {
     this.element = element;
     this.send = send;
     this.enabled = enabled;
     this.held = held;
     this.error = error;
-    this.points = new Map();
-    this.pending = [0, 0];
-    this.pendingKind = null;
-    this.flushTimer = null;
-    this.lastSent = -Infinity;
-    this.motionInFlight = 0;
-    this.generation = 0;
-    this.timer = null;
-    this.dragging = false;
-    this.gesture = null;
+    this.cancelled = cancelled;
     this.touchEvents = "ontouchstart" in window;
     element.addEventListener("contextmenu", (event) => event.preventDefault());
-    for (const [type, handle] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"]]) {
+    for (const [type, handle] of [["pointerdown", "down"], ["pointermove", "move"], ["pointerup", "up"]] as const) {
       element.addEventListener(type, (event) => {
         if (!this.touchEvents || event.pointerType !== "touch") this[handle](event);
       });
     }
     if (this.touchEvents) {
-      for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+      for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"] as const) {
         element.addEventListener(type, (event) => this.touch(event), { passive: false });
       }
     }
@@ -36,14 +70,15 @@ export class Touchpad {
       const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1;
       this.queue("scroll", event.deltaX * scale, event.deltaY * scale);
     }, { passive: false });
-    for (const kind of ["pointercancel", "lostpointercapture"]) {
+    for (const kind of ["pointercancel", "lostpointercapture"] as const) {
       element.addEventListener(kind, (event) => {
         if (this.points.has(event.pointerId)) this.cancel(true);
       });
     }
     element.addEventListener("keydown", (event) => {
       if (!this.enabled()) return;
-      const delta = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }[event.key];
+      const deltas: Partial<Record<string, Delta>> = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] };
+      const delta = deltas[event.key];
       if (delta) {
         event.preventDefault();
         this.dispatch("move", delta);
@@ -54,7 +89,7 @@ export class Touchpad {
     });
   }
 
-  dispatch(kind, value) {
+  dispatch<K extends PointerKind>(kind: K, value: CommandValues[K]): void {
     if (!this.enabled()) return;
     const motion = kind === "move" || kind === "scroll";
     const generation = this.generation;
@@ -76,7 +111,7 @@ export class Touchpad {
     );
   }
 
-  center() {
+  center(): Point {
     let x = 0;
     let y = 0;
     for (const point of this.points.values()) {
@@ -89,14 +124,14 @@ export class Touchpad {
     };
   }
 
-  touch(event) {
+  touch(event: TouchEvent): void {
     if (!this.enabled()) return;
     event.preventDefault();
     if (event.type === "touchcancel") {
       this.cancel(true);
       return;
     }
-    const contact = (touch) => ({
+    const contact = (touch: Touch): Contact => ({
       pointerId: `touch:${touch.identifier}`, button: 0,
       clientX: touch.clientX, clientY: touch.clientY,
       preventDefault() {},
@@ -121,23 +156,24 @@ export class Touchpad {
     if (this.points.size) this.moved();
   }
 
-  down(event, capture = true) {
+  down(event: Contact, capture = true): void {
     if (!this.enabled() || event.button !== 0) return;
     event.preventDefault();
-    if (capture) this.element.setPointerCapture(event.pointerId);
+    if (capture && typeof event.pointerId === "number") this.element.setPointerCapture(event.pointerId);
     this.points.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    clearTimeout(this.timer);
+    if (this.timer !== null) clearTimeout(this.timer);
     if (this.points.size === 1) {
       this.flush();
       this.gesture = { start: performance.now(), fingers: 1, distance: 0, ending: false, last: this.center(), suppressed: [0, 0] };
       this.timer = setTimeout(() => {
-        if (this.points.size === 1 && this.gesture?.distance < 5 && !this.held() && this.enabled()) {
+        if (this.points.size === 1 && this.gesture && this.gesture.distance < 5 && !this.held() && this.enabled()) {
           this.dragging = true;
           this.element.classList.add("dragging");
           this.dispatch("mouse-down", 1);
         }
       }, 350);
     } else {
+      if (!this.gesture) throw new Error("触控板手势状态无效");
       this.flush();
       this.pending = [0, 0];
       this.pendingKind = null;
@@ -152,7 +188,7 @@ export class Touchpad {
     }
   }
 
-  move(event) {
+  move(event: Contact): void {
     const point = this.points.get(event.pointerId);
     if (!point || !this.gesture) return;
     event.preventDefault();
@@ -161,7 +197,7 @@ export class Touchpad {
     this.moved();
   }
 
-  moved() {
+  moved(): void {
     if (!this.gesture) return;
     if (this.gesture.ending || this.gesture.fingers > 2) return;
     const center = this.center();
@@ -169,7 +205,7 @@ export class Touchpad {
     let dy = center.y - this.gesture.last.y;
     this.gesture.last = center;
     this.gesture.distance += Math.hypot(dx, dy);
-    if (this.gesture.distance >= 5) clearTimeout(this.timer);
+    if (this.gesture.distance >= 5 && this.timer !== null) clearTimeout(this.timer);
     if (this.gesture.distance < 5 && !this.dragging) {
       this.gesture.suppressed[0] += dx;
       this.gesture.suppressed[1] += dy;
@@ -184,7 +220,7 @@ export class Touchpad {
     this.queue(scroll ? "scroll" : "move", dx * scale, dy * scale);
   }
 
-  queue(kind, x, y) {
+  queue(kind: "move" | "scroll", x: number, y: number): void {
     if (this.pendingKind && this.pendingKind !== kind) {
       this.flush();
       this.pending = [0, 0];
@@ -195,7 +231,7 @@ export class Touchpad {
     this.schedule();
   }
 
-  schedule() {
+  schedule(): void {
     if (!this.enabled() || this.flushTimer !== null || this.motionInFlight >= MAX_MOTION_IN_FLIGHT
         || (Math.abs(this.pending[0]) < 1 && Math.abs(this.pending[1]) < 1)) return;
     const delay = Math.max(0, MOTION_INTERVAL_MS - (performance.now() - this.lastSent));
@@ -203,14 +239,14 @@ export class Touchpad {
     else this.flushTimer = setTimeout(() => this.flush(false), delay);
   }
 
-  flush(force = true) {
+  flush(force = true): void {
     if (this.flushTimer !== null) clearTimeout(this.flushTimer);
     this.flushTimer = null;
     if (!this.pendingKind) return;
     // Button boundaries force the final motion out before the button command, even under backpressure.
     while ((Math.abs(this.pending[0]) >= 1 || Math.abs(this.pending[1]) >= 1)
         && (force || this.motionInFlight < MAX_MOTION_IN_FLIGHT)) {
-      const delta = [
+      const delta: Delta = [
         Math.max(-4096, Math.min(4096, Math.trunc(this.pending[0]))),
         Math.max(-4096, Math.min(4096, Math.trunc(this.pending[1]))),
       ];
@@ -223,9 +259,9 @@ export class Touchpad {
     this.schedule();
   }
 
-  up(event) {
+  up(event: Pick<Contact, "pointerId">): void {
     if (!this.points.has(event.pointerId) || !this.gesture) return;
-    clearTimeout(this.timer);
+    if (this.timer !== null) clearTimeout(this.timer);
     this.flush();
     this.points.delete(event.pointerId);
     this.gesture.ending = true;
@@ -237,15 +273,16 @@ export class Touchpad {
     this.reset();
   }
 
-  cancel(release) {
+  cancel(release: boolean): void {
     if (release) this.flush();
     if (release && this.dragging) this.dispatch("mouse-up", 1);
     this.generation++;
     this.reset();
+    this.cancelled?.();
   }
 
-  reset() {
-    clearTimeout(this.timer);
+  reset(): void {
+    if (this.timer !== null) clearTimeout(this.timer);
     if (this.flushTimer !== null) clearTimeout(this.flushTimer);
     this.points.clear();
     this.gesture = null;

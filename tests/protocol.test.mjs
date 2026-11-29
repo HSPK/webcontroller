@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { encodeFrame, MAX_TEXT_BYTES, textBytes } from "../web/protocol.mjs";
+import { encodeFrame, MAX_TEXT_BYTES, textBytes } from "./.generated/protocol.js";
 
 test("binary key messages match Rust's little-endian wire format", () => {
   assert.deepEqual([...encodeFrame(0x12345678, "down", 0xe3)], [1, 1, 0x78, 0x56, 0x34, 0x12, 0xe3, 0]);
   assert.deepEqual([...encodeFrame(2, "chord", [0xe3, 6])], [1, 6, 2, 0, 0, 0, 0xe3, 0, 6, 0]);
+  assert.deepEqual([...encodeFrame(3, "down", 0x80)], [1, 1, 3, 0, 0, 0, 0x80, 0]);
+  assert.deepEqual([...encodeFrame(4, "up", 0x81)], [1, 2, 4, 0, 0, 0, 0x81, 0]);
 });
 
 test("text is bounded by UTF-8 bytes, not JS string length", () => {
@@ -24,6 +26,7 @@ test("invalid inputs and exhausted sequence numbers never enter the transport", 
   assert.throws(() => encodeFrame(1, "chord", [4, 4]));
   assert.throws(() => encodeFrame(1, "chord", []));
   assert.throws(() => encodeFrame(1, "unknown"));
+  assert.throws(() => encodeFrame(1, "constructor"));
 });
 
 test("pointer deltas, mouse buttons and double clicks use bounded binary frames", () => {

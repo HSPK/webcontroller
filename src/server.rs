@@ -52,9 +52,11 @@ pub struct Settings {
     pub backend: Option<InputHandle>,
     pub daemon_token: String,
     pub dry_run: bool,
+    pub key: Option<String>,
 }
 
 struct Pairing {
+    reusable: bool,
     ticket: Option<String>,
     expires: Instant,
     credential: Option<String>,
@@ -156,10 +158,18 @@ pub async fn serve(settings: Settings) -> Result<()> {
                 .to_owned(),
         );
     }
-    let ticket = secret()?;
+    let reusable = settings.key.is_some();
+    let ticket = match settings.key {
+        Some(key) => key,
+        None => secret()?,
+    };
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("pair", &ticket)
+        .finish();
     let (stopping, _) = tokio::sync::watch::channel(false);
     let state = Arc::new(App {
         pairing: Mutex::new(Pairing {
+            reusable,
             ticket: Some(ticket.clone()),
             expires: Instant::now() + Duration::from_secs(300),
             credential: None,
@@ -176,10 +186,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
     });
     let router = Router::new()
         .route("/", get(index))
-        .route("/app.mjs", get(app_js))
-        .route("/protocol.mjs", get(protocol_js))
-        .route("/transport.mjs", get(transport_js))
-        .route("/touchpad.mjs", get(touchpad_js))
+        .route("/app.js", get(app_js))
         .route("/style.css", get(css))
         .route("/api/pair", post(pair))
         .route("/health", get(health))
@@ -216,12 +223,18 @@ pub async fn serve(settings: Settings) -> Result<()> {
         "\nWeb Controller — {}",
         if state.dry_run { "DRY RUN" } else { "READY" }
     );
-    println!("Pair once within 5 minutes. This link grants keyboard access; do not share it.");
+    if reusable {
+        println!(
+            "Custom key enabled: reusable pairing, no expiry. This link grants keyboard access; do not share it."
+        );
+    } else {
+        println!("Pair once within 5 minutes. This link grants keyboard access; do not share it.");
+    }
     for url in &urls {
-        println!("PAIR_URL={url}#pair={ticket}");
+        println!("PAIR_URL={url}#{fragment}");
     }
     if !settings.no_qr {
-        let code = qrcode::QrCode::new(format!("{}#pair={ticket}", urls[0]))?;
+        let code = qrcode::QrCode::new(format!("{}#{fragment}", urls[0]))?;
         println!(
             "{}",
             code.render::<qrcode::render::unicode::Dense1x2>()
@@ -341,35 +354,14 @@ async fn index() -> impl IntoResponse {
 async fn app_js() -> impl IntoResponse {
     (
         [("content-type", "text/javascript; charset=utf-8")],
-        include_str!("../web/app.mjs"),
-    )
-}
-
-async fn protocol_js() -> impl IntoResponse {
-    (
-        [("content-type", "text/javascript; charset=utf-8")],
-        include_str!("../web/protocol.mjs"),
-    )
-}
-
-async fn transport_js() -> impl IntoResponse {
-    (
-        [("content-type", "text/javascript; charset=utf-8")],
-        include_str!("../web/transport.mjs"),
-    )
-}
-
-async fn touchpad_js() -> impl IntoResponse {
-    (
-        [("content-type", "text/javascript; charset=utf-8")],
-        include_str!("../web/touchpad.mjs"),
+        include_str!("../web/dist/app.js"),
     )
 }
 
 async fn css() -> impl IntoResponse {
     (
         [("content-type", "text/css; charset=utf-8")],
-        include_str!("../web/style.css"),
+        include_str!("../web/dist/style.css"),
     )
 }
 
@@ -411,7 +403,7 @@ async fn pair(
     if pairing.attempts > 10 {
         return (StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts").into_response();
     }
-    if pairing.expires <= Instant::now()
+    if (!pairing.reusable && pairing.expires <= Instant::now())
         || !pairing
             .ticket
             .as_ref()
@@ -423,9 +415,14 @@ async fn pair(
         )
             .into_response();
     }
+    if let Some(token) = &pairing.credential {
+        return Json(serde_json::json!({ "token": token })).into_response();
+    }
     match secret() {
         Ok(token) => {
-            pairing.ticket = None;
+            if !pairing.reusable {
+                pairing.ticket = None;
+            }
             pairing.credential = Some(token.clone());
             Json(serde_json::json!({ "token": token })).into_response()
         }

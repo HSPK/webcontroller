@@ -79,6 +79,73 @@ mod native {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(value: *const c_void);
+        fn CFRetain(value: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> Event;
+        fn sel_registerName(name: *const std::ffi::c_char) -> Event;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> Event;
+        fn objc_autoreleasePoolPop(pool: Event);
+    }
+
+    struct AutoreleasePool(Event);
+
+    impl AutoreleasePool {
+        fn new() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
+    fn volume_event(key: u16, down: bool) -> Result<Event> {
+        let _pool = AutoreleasePool::new();
+        let code = match key {
+            0x80 => 0_isize,
+            0x81 => 1_isize,
+            _ => bail!("unsupported volume key: {key}"),
+        };
+        let state = if down { 0x0a } else { 0x0b };
+        // Volume uses NX_SYSDEFINED / NX_SUBTYPE_AUX_CONTROL_BUTTONS, not virtual keyboard keys.
+        // objc_msgSend must use the exact NSEvent factory ABI, including NSPoint by value.
+        let create: unsafe extern "C" fn(
+            Event,
+            Event,
+            usize,
+            Point,
+            usize,
+            f64,
+            isize,
+            Event,
+            i16,
+            isize,
+            isize,
+        ) -> Event = unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        let get: unsafe extern "C" fn(Event, Event) -> Event =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        unsafe {
+            let event = create(
+                objc_getClass(c"NSEvent".as_ptr()),
+                sel_registerName(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:".as_ptr()),
+                14, Point { x: 0.0, y: 0.0 }, (state << 8) as usize, 0.0, 0,
+                ptr::null_mut(), 8, (code << 16) | (state << 8), -1,
+            );
+            ensure!(!event.is_null(), "cannot create system volume event");
+            let cg_event = get(event, sel_registerName(c"CGEvent".as_ptr()));
+            ensure!(!cg_event.is_null(), "cannot convert system volume event");
+            CFRetain(cg_event);
+            Ok(cg_event)
+        }
     }
 
     #[link(name = "System")]
@@ -162,6 +229,19 @@ mod native {
 
     impl Adapter for Mac {
         fn key(&mut self, key: u16, down: bool, modifiers: u8) -> Result<()> {
+            if matches!(key, 0x80..=0x81) {
+                if down {
+                    // The executor owns hold/repeat timing; each step is a complete media-key press.
+                    for pressed in [true, false] {
+                        let event = volume_event(key, pressed)?;
+                        unsafe {
+                            CGEventPost(0, event);
+                            CFRelease(event);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let code = match key {
                 0x04..=0x1d => [
                     0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9,
@@ -297,6 +377,35 @@ mod native {
         use super::*;
 
         #[test]
+        fn volume_events_encode_system_media_keys_without_posting_input() {
+            let _pool = AutoreleasePool::new();
+            let from_cg: unsafe extern "C" fn(Event, Event, Event) -> Event =
+                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+            let integer: unsafe extern "C" fn(Event, Event) -> isize =
+                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+            for (key, code) in [(0x80, 0), (0x81, 1)] {
+                for down in [true, false] {
+                    let cg_event = volume_event(key, down).unwrap();
+                    unsafe {
+                        let event = from_cg(
+                            objc_getClass(c"NSEvent".as_ptr()),
+                            sel_registerName(c"eventWithCGEvent:".as_ptr()),
+                            cg_event,
+                        );
+                        assert!(!event.is_null());
+                        assert_eq!(integer(event, sel_registerName(c"type".as_ptr())), 14);
+                        assert_eq!(integer(event, sel_registerName(c"subtype".as_ptr())), 8);
+                        assert_eq!(
+                            integer(event, sel_registerName(c"data1".as_ptr())),
+                            (code << 16) | (if down { 0x0a } else { 0x0b } << 8),
+                        );
+                        CFRelease(cg_event);
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn native_input_thread_can_request_interactive_qos() {
             std::thread::spawn(|| {
                 request_interactive_qos().unwrap();
@@ -390,6 +499,20 @@ mod native {
 
     impl Adapter for Windows {
         fn key(&mut self, key: u16, down: bool, _modifiers: u8) -> Result<()> {
+            if matches!(key, 0x80..=0x81) {
+                return inject(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: if key == 0x80 { 0xaf } else { 0xae },
+                            wScan: 0,
+                            dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
             let (scan, extended) = match key {
                 0x04..=0x1d => (
                     [

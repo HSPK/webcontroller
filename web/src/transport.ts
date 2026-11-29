@@ -1,17 +1,72 @@
-import { encodeFrame } from "./protocol.mjs";
+import { encodeFrame } from "./protocol";
+import type { CommandKind, CommandValues, EmptyKind } from "./protocol";
+import { errorMessage } from "./errors";
+
+interface Ready {
+  kind: "ready";
+  platform: string;
+  dry_run: boolean;
+  transport?: string;
+}
+export interface Ack {
+  kind: "ack";
+  sequence: number;
+  ok: boolean;
+  error?: string;
+}
+export type ConnectionState =
+  | ({ connected: true } & Ready)
+  | { connected: false; connecting?: boolean; reason?: string };
+interface Events { state: ConnectionState; latency: number }
+interface Pending {
+  resolve: (ack: Ack) => void;
+  reject: (error: unknown) => void;
+  started: number;
+  kind: CommandKind;
+}
+
+function parseMessage(data: unknown): Ready | Ack | { kind: "error"; error?: string } {
+  if (typeof data !== "string") throw new Error("收到无效的服务端消息");
+  const value: unknown = JSON.parse(data);
+  if (typeof value !== "object" || value === null) throw new Error("收到无效的服务端消息");
+  const message = value as Record<string, unknown>;
+  if (message.kind === "ready") {
+    if (typeof message.platform !== "string" || typeof message.dry_run !== "boolean"
+        || (message.transport !== undefined && typeof message.transport !== "string")) {
+      throw new Error("收到无效的连接响应");
+    }
+    return value as Ready;
+  }
+  if (message.kind === "ack") {
+    if (typeof message.sequence !== "number" || !Number.isInteger(message.sequence)
+        || typeof message.ok !== "boolean" || (message.error !== undefined && typeof message.error !== "string")) {
+      throw new Error("收到无效的输入确认");
+    }
+    return value as Ack;
+  }
+  if (message.kind === "error") {
+    if (message.error !== undefined && typeof message.error !== "string") throw new Error("收到无效的服务端错误");
+    return value as { kind: "error"; error?: string };
+  }
+  throw new Error("收到未知的服务端消息");
+}
 
 export class Controller extends EventTarget {
-  socket = null;
+  socket: WebSocket | null = null;
   sequence = 0;
   ready = false;
-  pending = new Map();
-  timer = null;
+  pending = new Map<number, Pending>();
+  timer: ReturnType<typeof setInterval> | null = null;
 
-  emit(kind, detail) {
+  private emit<K extends keyof Events>(kind: K, detail: Events[K]): void {
     this.dispatchEvent(new CustomEvent(kind, { detail }));
   }
 
-  connect(token) {
+  on<K extends keyof Events>(kind: K, listener: (detail: Events[K]) => void): void {
+    this.addEventListener(kind, (event) => listener((event as CustomEvent<Events[K]>).detail));
+  }
+
+  connect(token: string): void {
     this.close("正在建立新连接");
     this.emit("state", { connected: false, connecting: true });
     const url = new URL("/ws/control", location.href);
@@ -28,11 +83,11 @@ export class Controller extends EventTarget {
     socket.addEventListener("message", (event) => {
       if (this.socket !== socket) return;
       try {
-        const message = JSON.parse(event.data);
+        const message = parseMessage(event.data);
         if (message.kind === "ready") {
           clearTimeout(timeout);
           this.ready = true;
-          this.emit("state", { connected: true, ...message });
+          this.emit("state", { ...message, connected: true });
           this.timer = setInterval(() => {
             const oldest = this.pending.values().next().value;
             if (oldest && performance.now() - oldest.started >= 1000) {
@@ -59,7 +114,7 @@ export class Controller extends EventTarget {
           throw new Error("收到未知的服务端消息");
         }
       } catch (error) {
-        this.close(error.message);
+        this.close(errorMessage(error));
       }
     });
     socket.addEventListener("close", () => {
@@ -72,8 +127,10 @@ export class Controller extends EventTarget {
     });
   }
 
-  send(kind, value) {
-    return new Promise((resolve, reject) => {
+  send<K extends CommandKind>(kind: K, value: CommandValues[K]): Promise<Ack>;
+  send(kind: EmptyKind): Promise<Ack>;
+  send(kind: CommandKind, value?: CommandValues[CommandKind]): Promise<Ack> {
+    return new Promise<Ack>((resolve, reject) => {
       if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
         reject(new Error("尚未连接电脑"));
         return;
@@ -95,13 +152,13 @@ export class Controller extends EventTarget {
       try {
         this.socket.send(frame);
       } catch (error) {
-        this.close(`发送失败，结果可能不确定：${error.message}`);
+        this.close(`发送失败，结果可能不确定：${errorMessage(error)}`);
       }
     });
   }
 
-  close(reason = "控制已暂停") {
-    clearInterval(this.timer);
+  close(reason = "控制已暂停"): void {
+    if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     const socket = this.socket;
     this.socket = null;
@@ -114,7 +171,7 @@ export class Controller extends EventTarget {
     this.emit("state", { connected: false, reason });
   }
 
-  suspend() {
+  suspend(): void {
     if (this.ready) this.send("release").catch(() => {});
     this.close("控制已暂停，恢复连接不会重放输入");
   }

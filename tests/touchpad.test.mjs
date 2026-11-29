@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Touchpad } from "../web/touchpad.mjs";
+import { Touchpad } from "./.generated/touchpad.js";
 
 function setup(t) {
   let now = 0;

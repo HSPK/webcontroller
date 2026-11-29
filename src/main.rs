@@ -39,6 +39,8 @@ struct Listen {
     dry_run: bool,
     #[arg(long, help = "Do not print a terminal QR code")]
     no_qr: bool,
+    #[arg(long, value_parser = parse_key, help = "Reusable pairing key (16–256 bytes, no whitespace); keep private")]
+    key: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -119,7 +121,15 @@ fn settings(
         backend,
         daemon_token,
         dry_run: listen.dry_run,
+        key: listen.key,
     }
+}
+
+fn parse_key(value: &str) -> std::result::Result<String, String> {
+    if !(16..=256).contains(&value.len()) || value.chars().any(char::is_whitespace) {
+        return Err("key must be 16–256 UTF-8 bytes without whitespace".into());
+    }
+    Ok(value.to_owned())
 }
 
 pub async fn shutdown_signal() -> std::io::Result<()> {
@@ -135,5 +145,51 @@ pub async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_key_is_optional_and_supported_by_both_listener_modes() {
+        assert!(
+            Cli::try_parse_from(["webcontroller"])
+                .unwrap()
+                .listen
+                .key
+                .is_none()
+        );
+        let key = "test-custom-key-123456";
+        assert_eq!(
+            Cli::try_parse_from(["webcontroller", "--key", key])
+                .unwrap()
+                .listen
+                .key
+                .as_deref(),
+            Some(key)
+        );
+        let cli = Cli::try_parse_from([
+            "webcontroller",
+            "server",
+            "--daemon-token",
+            "test-daemon-token-at-least-32-characters",
+            "--key",
+            key,
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Some(Mode::Server { listen, .. }) if listen.key.as_deref() == Some(key))
+        );
+    }
+
+    #[test]
+    fn custom_key_rejects_empty_short_oversized_and_whitespace_values() {
+        for key in ["", "short", "contains whitespace-123", &"a".repeat(257)] {
+            assert!(parse_key(key).is_err());
+        }
+        assert!(parse_key(&"a".repeat(16)).is_ok());
+        assert!(parse_key(&"a".repeat(256)).is_ok());
     }
 }

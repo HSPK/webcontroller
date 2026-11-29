@@ -154,7 +154,7 @@ impl Frame {
 }
 
 pub fn supported_key(key: u16) -> bool {
-    matches!(key, 0x04..=0x45 | 0x49..=0x63 | 0x65 | 0xe0..=0xe7)
+    matches!(key, 0x04..=0x45 | 0x49..=0x63 | 0x65 | 0x80..=0x81 | 0xe0..=0xe7)
 }
 
 #[cfg(test)]
@@ -166,6 +166,8 @@ mod tests {
         for command in [
             Command::Down(0xe0),
             Command::Up(0xe0),
+            Command::Down(0x80),
+            Command::Up(0x81),
             Command::Text("你好 👋".into()),
             Command::Release,
             Command::Heartbeat,
