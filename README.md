@@ -53,7 +53,18 @@ One Rust binary on your computer. A browser on your phone. Nothing in between.
 
 ## Quick start
 
-**Requirements:** Rust 1.88+ and a Mac or Windows PC in an interactive desktop session.
+Download a **single standalone executable** from [Releases](https://github.com/HSPK/webcontroller/releases/latest):
+`webcontroller-macos-arm64` (Apple Silicon), `webcontroller-macos-x64` (Intel),
+or `webcontroller-windows-x64.exe`. The web client is embedded; no runtime installation
+or additional web files are required. Verify the download against `SHA256SUMS`.
+
+On macOS, run `chmod +x webcontroller-macos-arm64` and then
+`./webcontroller-macos-arm64` (substitute `macos-x64` on Intel).
+On Windows, run `.\webcontroller-windows-x64.exe` in PowerShell.
+These binaries are not Developer ID / Authenticode signed or notarized;
+the operating system may ask you to explicitly approve the verified download.
+
+**Building from source:** Rust 1.88+ and a Mac or Windows PC in an interactive desktop session.
 
 ```sh
 git clone https://github.com/HSPK/webcontroller.git

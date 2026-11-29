@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: webcontroller
+            asset: webcontroller-macos-arm64
+            rustflags: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: webcontroller
+            asset: webcontroller-macos-x64
+            rustflags: ""
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            binary: webcontroller.exe
+            asset: webcontroller-windows-x64.exe
+            rustflags: "-C target-feature=+crt-static"
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Verify release version
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from "node:fs";
+          const version = readFileSync("Cargo.toml", "utf8").match(/^version = "([^"]+)"$/m)?.[1];
+          const expected = `refs/tags/v${version}`;
+          if (!version || process.env.GITHUB_REF !== expected) {
+            throw new Error(`Run this workflow on ${expected}, not ${process.env.GITHUB_REF}`);
+          }
+          JS
+      - name: Verify embedded web assets
+        run: npm ci && npm run typecheck && npm run check:assets
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+      - name: Test native build
+        run: cargo test --locked --target "${{ matrix.target }}"
+      - name: Build standalone binary
+        run: cargo build --locked --release --target "${{ matrix.target }}"
+      - name: Package binary
+        run: |
+          mkdir -p release
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "release/${{ matrix.asset }}"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            codesign --force --sign - "release/${{ matrix.asset }}"
+          fi
+          "release/${{ matrix.asset }}" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: release/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release
+        run: sha256sum webcontroller-* > SHA256SUMS
+      - name: Publish all platforms together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --verify-tag \
+            --title "Nearby $GITHUB_REF_NAME" \
+            --notes-file .github/release-notes.md \
+            --draft
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
