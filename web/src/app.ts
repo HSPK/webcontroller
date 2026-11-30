@@ -21,22 +21,21 @@ const preferences = new Preferences(notice, () => input.releasePointers());
 const input: InputControls = new InputControls(controller, {
   enabled: () => controller.ready && !text.busy,
   platform: () => platform,
-  changed: refresh,
+  changed: () => { refreshControls(); text.refresh(); },
   result: (message) => text.setResult(message),
   report: notice.report,
   preferences: () => preferences.touchpad,
 });
 const text: TextInput = new TextInput(controller, notice, {
   held: () => input.heldCount > 0,
-  heldLabels: () => input.heldLabels,
   releasePointers: () => input.releasePointers(),
-  changed: refresh,
+  changed: refreshInput,
 });
 const surface = new InputSurface({
   attach: (node, enabled, cancelled) => input.attachTouchpad(node, enabled, cancelled),
   ready: () => controller.ready,
   enabled: () => controller.ready && !text.sending,
-  changed: refresh,
+  changed: refreshControls,
   waiting: () => text.pointerWaiting(),
 });
 const modes = new Modes(keyboard, () => input.releasePointers(), () => controller.ready,
@@ -51,18 +50,45 @@ new ConnectionView(controller, notice, {
   platform: (name) => { if (name === "macos" || name === "windows") platform = name; },
 });
 
-function refresh(): void {
-  surface.refresh();
+function refreshControls(): void {
   input.setEnabled(controller.ready && !text.busy);
+}
+
+function refreshInput(): void {
+  surface.refresh();
+  refreshControls();
   text.refresh();
+}
+
+function refresh(): void {
+  refreshInput();
   modes.setEnabled(controller.ready);
 }
 
+document.addEventListener("selectstart", (event) => {
+  const node = event.target;
+  const element = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
+  if (element?.closest("button")) event.preventDefault();
+});
+let pendingHaptic: { target: Element; kind: "tap" | "confirm"; at: number } | null = null;
 document.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   const target = event.target instanceof Element ? event.target.closest("#app button:not(:disabled)") : null;
   if (!target) return;
-  preferences.vibrate(target.matches(".primary, .remote-ok, .enter, #release") ? "confirm" : "tap");
+  const kind = target.matches(".primary, .remote-ok, .enter, #release") ? "confirm" : "tap";
+  if (!preferences.vibrate(kind, false, target)) {
+    pendingHaptic = { target, kind, at: performance.now() };
+  } else {
+    pendingHaptic = null;
+  }
+});
+document.addEventListener("click", (event) => {
+  if (!pendingHaptic) return;
+  const pending = pendingHaptic;
+  pendingHaptic = null;
+  if (performance.now() - pending.at > 450) return;
+  const target = event.target instanceof Element ? event.target.closest("#app button:not(:disabled)") : null;
+  if (target === pending.target) preferences.vibrate(pending.kind, false, target);
 });
 document.addEventListener("visibilitychange", () => { if (document.hidden) controller.suspend(); });
 window.addEventListener("pagehide", () => controller.suspend());

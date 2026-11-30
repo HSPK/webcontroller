@@ -12,6 +12,9 @@ interface Options {
 export class InputSurface {
   private pointer = false;
   private draining = false;
+  private lastReady?: boolean;
+  private lastVisible?: boolean;
+  private lastPointer?: boolean;
   private readonly editingContacts = new Set<string>();
   private readonly pointerContacts = new Set<string>();
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,8 +75,12 @@ export class InputSurface {
 
   refresh(): void {
     if (!this.options.enabled() && this.pointerContacts.size && !this.draining) this.pad.cancel(false);
-    setDisabled(this.textOption, !this.options.ready());
-    setDisabled(this.pointerOption, !this.options.ready());
+    const ready = this.options.ready();
+    if (ready !== this.lastReady) {
+      this.lastReady = ready;
+      setDisabled(this.textOption, !ready);
+      setDisabled(this.pointerOption, !ready);
+    }
     this.render();
   }
 
@@ -99,14 +106,21 @@ export class InputSurface {
 
   private render(): void {
     const visible = this.active || (this.draining && this.pointerContacts.size > 0);
-    this.layer.hidden = !visible;
+    if (visible === this.lastVisible && this.pointer === this.lastPointer) return;
     this.layer.tabIndex = this.pointer && visible ? 0 : -1;
-    this.badge.hidden = !visible;
-    this.surface.dataset.pointer = String(visible);
-    this.textOption.setAttribute("aria-checked", String(!this.pointer));
-    this.pointerOption.setAttribute("aria-checked", String(this.pointer));
-    this.textOption.tabIndex = this.pointer ? -1 : 0;
-    this.pointerOption.tabIndex = this.pointer ? 0 : -1;
+    if (visible !== this.lastVisible) {
+      this.lastVisible = visible;
+      this.layer.hidden = !visible;
+      this.badge.hidden = !visible;
+      this.surface.dataset.pointer = String(visible);
+    }
+    if (this.pointer !== this.lastPointer) {
+      this.lastPointer = this.pointer;
+      this.textOption.setAttribute("aria-checked", String(!this.pointer));
+      this.pointerOption.setAttribute("aria-checked", String(this.pointer));
+      this.textOption.tabIndex = this.pointer ? -1 : 0;
+      this.pointerOption.tabIndex = this.pointer ? 0 : -1;
+    }
   }
 
   private settle(): void {

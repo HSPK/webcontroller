@@ -2,6 +2,7 @@ import type { KeyboardElements } from "../keyboard/render";
 import { buttons, element, setDisabled } from "./dom";
 
 export class Modes {
+  private lastEnabled?: boolean;
   private readonly tabs = buttons("button[data-mode]");
   private readonly panels = [...document.querySelectorAll<HTMLElement>("[data-panel]")];
 
@@ -54,6 +55,8 @@ export class Modes {
   }
 
   setEnabled(enabled: boolean): void {
+    if (enabled === this.lastEnabled) return;
+    this.lastEnabled = enabled;
     this.tabs.forEach((tab) => setDisabled(tab, !enabled));
   }
 }

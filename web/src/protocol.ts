@@ -35,7 +35,34 @@ function numbers(value: unknown): value is number[] {
   return Array.isArray(value) && value.every((item: unknown) => typeof item === "number");
 }
 
+function validDelta(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && Math.abs(value) <= 4096;
+}
+
+function validButton(value: unknown): value is number {
+  return value === 1 || value === 2 || value === 3;
+}
+
+interface FrameScratch {
+  frames: Partial<Record<number, Uint8Array>>;
+  view: DataView;
+}
+
+// Each returned frame may be overwritten by the next call. Use only for synchronous WebSocket.send.
+export function createFrameEncoder(): typeof encodeFrame {
+  const buffer = new Uint8Array(10);
+  const scratch = {
+    frames: { 0: buffer.subarray(0, 6), 1: buffer.subarray(0, 7), 2: buffer.subarray(0, 8), 4: buffer },
+    view: new DataView(buffer.buffer),
+  };
+  return (sequence, kind, value) => encode(sequence, kind, value, scratch);
+}
+
 export function encodeFrame(sequence: number, kind: string, value?: unknown): Uint8Array {
+  return encode(sequence, kind, value);
+}
+
+function encode(sequence: number, kind: string, value: unknown, scratch?: FrameScratch): Uint8Array {
   if (!Number.isInteger(sequence) || sequence < 1 || sequence > 0xffffffff) {
     throw new Error("消息序号已耗尽，请重新连接");
   }
@@ -60,25 +87,25 @@ export function encodeFrame(sequence: number, kind: string, value?: unknown): Ui
     payload = value;
     payloadLength = value.length * 2;
   } else if (kind === "move" || kind === "scroll") {
-    if (!numbers(value) || value.length !== 2
-        || !value.every((delta) => Number.isInteger(delta) && Math.abs(delta) <= 4096)) {
+    if (!Array.isArray(value) || value.length !== 2 || !validDelta(value[0]) || !validDelta(value[1])) {
       throw new Error("无效的鼠标位移");
     }
     payload = value;
     payloadLength = 4;
   } else if (kind === "mouse-down" || kind === "mouse-up") {
-    if (typeof value !== "number" || ![1, 2, 3].includes(value)) throw new Error("无效的鼠标按键");
+    if (!validButton(value)) throw new Error("无效的鼠标按键");
     payload = value;
     payloadLength = 1;
   } else if (kind === "click") {
-    if (!numbers(value) || value.length !== 2 || ![1, 2, 3].includes(value[0]) || ![1, 2].includes(value[1])) {
+    if (!Array.isArray(value) || value.length !== 2 || !validButton(value[0]) || (value[1] !== 1 && value[1] !== 2)) {
       throw new Error("无效的鼠标点击");
     }
     payload = value;
     payloadLength = 2;
   }
-  const frame = new Uint8Array(6 + payloadLength);
-  const view = new DataView(frame.buffer);
+  const reusable = kind === "text" || kind === "chord" ? undefined : scratch?.frames[payloadLength];
+  const frame = reusable ?? new Uint8Array(6 + payloadLength);
+  const view = reusable ? scratch!.view : new DataView(frame.buffer);
   frame[0] = 1;
   frame[1] = opcode;
   view.setUint32(2, sequence, true);

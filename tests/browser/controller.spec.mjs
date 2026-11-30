@@ -465,7 +465,8 @@ test("malformed ready messages never enable controls or send input", async ({ pa
   });
   await page.reload();
   wire = [];
-  await expect(page.locator("#notice-text")).toHaveText("收到无效的连接响应");
+  await expect(page.locator("#resume-description")).toHaveText("收到无效的连接响应");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#controls")).toBeHidden();
   await expect(page.locator("#resume")).toBeVisible();
   expect(sent()).toHaveLength(0);
@@ -494,11 +495,18 @@ test("the status dot distinguishes stable, slow, poor and disconnected connectio
     await expect(dot).toHaveAttribute("data-state", "stable");
     await expect(dot).toBeHidden();
     expect(await page.locator(".controller-header").evaluate((element) => getComputedStyle(element).borderBottomWidth)).toBe("0px");
-    latency = 150;
+    // A single isolated Wi-Fi spike must not flash the yellow unstable indicator.
+    latency = 140;
+    await page.waitForTimeout(300);
+    latency = 10;
+    await page.waitForTimeout(300);
+    await expect(dot).toHaveAttribute("data-state", "stable");
+    await expect(dot).toBeHidden();
+    latency = 180;
     await expect(dot).toHaveAttribute("data-state", "unstable");
     await expect(dot).toBeVisible();
     const slowColor = await dot.evaluate((element) => getComputedStyle(element).backgroundColor);
-    latency = 350;
+    latency = 360;
     await expect(dot).toHaveAttribute("data-state", "poor");
     await expect(dot).toBeVisible();
     const poorColor = await dot.evaluate((element) => getComputedStyle(element).backgroundColor);
@@ -668,7 +676,9 @@ test("a failed text submission never sends Enter or discards the draft", async (
   await expect(page.locator("#status")).toHaveText("已连接电脑");
   await page.locator("#text").fill("需要保留的草稿");
   await page.locator("#send-enter").tap();
-  await expect(page.locator("#notice")).toContainText("电脑端输入失败");
+  await expect(page.locator("#resume")).toBeVisible();
+  await expect(page.locator("#resume-description")).toHaveText("电脑端输入失败");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#text")).toHaveValue("需要保留的草稿");
   expect(commands).toEqual([3]);
 });
@@ -738,11 +748,12 @@ test("window blur releases held controls without disconnecting", async ({ page }
   await expect.poll(() => sent().at(-1)?.opcode).toBe(6);
 });
 
-test("modifier toggles and window blur clear inline feedback without leaking draft hints", async ({ page }) => {
+test("modifier toggles and window blur keep held status in top-right release without leaking bottom hints", async ({ page }) => {
   await page.locator("#tab-control").click();
   const modifier = page.locator('#modifiers [data-modifier="224"]');
   await modifier.tap();
-  await expect(page.locator("#input-result")).toContainText("已按住 Ctrl");
+  await expect(page.locator("#release-count")).toHaveText("1");
+  await expect(page.locator("#release")).toHaveAttribute("title", /Ctrl/);
   await modifier.tap();
   await page.locator("#tab-input").click();
   await expect(page.locator("#input-feedback")).toBeHidden();
@@ -753,13 +764,14 @@ test("modifier toggles and window blur clear inline feedback without leaking dra
   await page.locator("#tab-control").click();
   await modifier.tap();
   await page.locator("#tab-input").click();
-  await expect(page.locator("#input-feedback")).toContainText("已按住 Ctrl");
+  await expect(page.locator("#input-feedback")).toBeHidden();
+  await expect(page.locator("#release-count")).toHaveText("1");
   await expect(page.locator("#send-text")).toBeDisabled();
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await expect(page.locator("#input-feedback")).toBeHidden();
   await expect(page.locator("#input-feedback-text")).toBeEmpty();
   await expect(page.locator("#input-result")).toBeEmpty();
-  await expect(page.locator("#input-release")).toBeHidden();
+  await expect(page.locator("#release-count")).toBeHidden();
   await expect(page.locator("#send-text")).toBeEnabled();
 });
 
@@ -1075,6 +1087,28 @@ test("two-finger touch-event batches scroll up and down on both touchpads", asyn
   }
 });
 
+test("a staggered flick glides on the wire until changing tabs", async ({ page }) => {
+  await page.locator("#tab-touchpad").click();
+  const contacts = (y) => [[1, 50, y], [2, 90, y]];
+  const frame = () => page.evaluate(() => new Promise(requestAnimationFrame));
+  const scrollCount = () => sent().filter((entry) => entry.opcode === 10).length;
+  await touchSnapshot(page, "#touchpad", "touchstart", contacts(120));
+  for (let i = 1; i <= 5; i++) {
+    await frame();
+    await touchSnapshot(page, "#touchpad", "touchmove", contacts(120 - i * 12));
+  }
+  const before = scrollCount();
+  const [first, second] = contacts(60);
+  await touchSnapshot(page, "#touchpad", "touchend", [second], [first]);
+  await expect.poll(scrollCount).toBeGreaterThan(before + 2);
+  await touchSnapshot(page, "#touchpad", "touchend", [], [second]);
+  await page.locator("#tab-keyboard").click();
+  await frame();
+  const stopped = scrollCount();
+  for (let i = 0; i < 6; i++) await frame();
+  expect(scrollCount()).toBe(stopped);
+});
+
 test("touchpad wheel gestures scroll without highlighting the pressed surface", async ({ page }) => {
   await page.locator("#tab-touchpad").click();
   const pad = page.locator("#touchpad");
@@ -1187,7 +1221,7 @@ test("connecting has focus and progress, cancellation returns to resume, and re-
   expect(await page.evaluate(() => sessionStorage.getItem("nearby-token"))).toBeNull();
 });
 
-test("a connection timeout leaves a Chinese error and a direct way to pair again", async ({ page }) => {
+test("a connection timeout leaves a concise resume message without an extra top notice", async ({ page }) => {
   await page.routeWebSocket("**/ws/control", () => {});
   await page.clock.install();
   await page.reload();
@@ -1195,7 +1229,9 @@ test("a connection timeout leaves a Chinese error and a direct way to pair again
   await page.clock.fastForward(4100);
   await expect(page.locator("#connecting")).toBeHidden();
   await expect(page.locator("#resume")).toBeVisible();
-  await expect(page.locator("#notice-text")).toContainText("连接超时");
+  await expect(page.locator("#resume-title")).toHaveText("连接已断开");
+  await expect(page.locator("#resume-description")).toHaveText("连接超时");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#repair")).toBeVisible();
 });
 
@@ -1208,7 +1244,7 @@ test("empty pairing input is localized and the pairing form stays busy until HTT
   await page.locator("#notice-close").click();
   await page.evaluate(() => {
     window.fetch = () => new Promise((resolve) => {
-      window.finishPair = () => resolve(new Response("pairing link expired, used, or invalid", { status: 401 }));
+      window.finishPair = () => resolve(new Response("pairing link used or invalid", { status: 401 }));
     });
   });
   await page.locator("#pair-link").fill("invalid-key");
@@ -1219,45 +1255,44 @@ test("empty pairing input is localized and the pairing form stays busy until HTT
   await page.evaluate(() => window.finishPair());
   await expect(page.locator("#pair-submit")).toBeEnabled();
   await expect(page.locator("#pair-submit")).toHaveText("配对并连接");
-  await expect(page.locator("#notice-text")).toHaveText("配对链接或密钥无效、已使用或已过期，请在电脑端重新获取");
+  await expect(page.locator("#notice-text")).toHaveText("配对链接或密钥无效或已使用");
   await expect(page.locator("#notice")).toHaveAttribute("data-severity", "error");
 });
 
-test("busy and replaced connections have actionable Chinese copy without discarding valid credentials", async ({ page }) => {
+test("busy and replaced connections show concise resume copy without an extra top notice or discarding credentials", async ({ page }) => {
   let reason = "another controller is active";
   await page.routeWebSocket("**/ws/control", (socket) => {
     socket.onMessage(() => socket.send(JSON.stringify({ kind: "error", error: reason })));
   });
   await page.reload();
-  await expect(page.locator("#notice-text")).toHaveText("已有其他设备正在控制电脑，请稍后重试");
   await expect(page.locator("#resume")).toBeVisible();
+  await expect(page.locator("#resume-description")).toHaveText("已有其他设备正在控制");
+  await expect(page.locator("#notice")).toBeHidden();
   expect(await page.evaluate(() => !!sessionStorage.getItem("nearby-token"))).toBe(true);
-  await page.locator("#notice-close").click();
   reason = "connection replaced";
   await page.locator("#reconnect").click();
-  await expect(page.locator("#notice-text")).toContainText("控制连接已被替换");
+  await expect(page.locator("#resume-description")).toHaveText("控制连接已被替换");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#repair")).toBeVisible();
 });
 
-test("background events preserve an existing disconnect error and offline resume state", async ({ page }) => {
+test("background events preserve an existing disconnect reason and offline resume state", async ({ page }) => {
   await page.routeWebSocket("**/ws/control", (socket) => {
     socket.onMessage(() => socket.send(JSON.stringify({ kind: "error", error: "another controller is active" })));
   });
   await page.reload();
-  await expect(page.locator("#notice-text")).toHaveText("已有其他设备正在控制电脑，请稍后重试");
+  await expect(page.locator("#resume-description")).toHaveText("已有其他设备正在控制");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#status-dot")).toHaveAttribute("data-state", "offline");
-  const description = await page.locator("#resume-description").textContent();
   await page.evaluate(() => {
     Object.defineProperty(document, "hidden", { configurable: true, value: true });
     document.dispatchEvent(new Event("visibilitychange"));
     window.dispatchEvent(new Event("pagehide"));
   });
-  await expect(page.locator("#notice")).toBeVisible();
-  await expect(page.locator("#notice")).toHaveAttribute("data-severity", "error");
-  await expect(page.locator("#notice-text")).toHaveText("已有其他设备正在控制电脑，请稍后重试");
+  await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#status-dot")).toHaveAttribute("data-state", "offline");
-  await expect(page.locator("#resume-description")).toHaveText(description);
-  await expect(page.locator("#resume-description")).not.toContainText("切换应用后已暂停控制");
+  await expect(page.locator("#resume-title")).toHaveText("连接已断开");
+  await expect(page.locator("#resume-description")).toHaveText("已有其他设备正在控制");
 });
 
 test("background events leave pairing settings open before a connection exists", async ({ page }) => {
@@ -1298,20 +1333,20 @@ test("surface segments are idempotent and keyboard accessible with a calm pointe
   expect(sent()).toEqual([]);
 });
 
-test("held keys have visible named feedback and a focus-preserving quick release without layout shift", async ({ page }) => {
+test("held keys use top-right release with focus preservation and no bottom held banner", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.locator("#tab-control").click();
   await page.locator('#modifiers [data-modifier="227"]').tap();
   await page.locator("#tab-input").click();
   await page.locator("#text").fill("保留这段草稿");
   const before = await page.locator("#text").boundingBox();
-  await expect(page.locator("#input-feedback")).toContainText(`已按住 ${process.platform === "darwin" ? "⌘" : "Win"}`);
-  await expect(page.locator("#input-feedback")).toContainText("暂不可发送文本");
+  await expect(page.locator("#input-feedback")).toBeHidden();
   await expect(page.locator("#send-text")).toBeDisabled();
   await expect(page.locator("#release-count")).toHaveText("1");
   await expect(page.locator("#release")).toHaveAttribute("aria-label", "释放所有按键（已按住 1 个）");
+  await expect(page.locator("#release")).toHaveAttribute("title", new RegExp(`已按住 ${process.platform === "darwin" ? "⌘" : "Win"}`));
   await assertFits(page);
-  await page.locator("#input-release").tap();
+  await page.locator("#release").tap();
   await expect(page.locator("#send-text")).toBeEnabled();
   await expect(page.locator("#text")).toBeFocused();
   await expect(page.locator("#text")).toHaveValue("保留这段草稿");
@@ -1326,9 +1361,8 @@ test("inline feedback reserves padding only when visible and keeps short editors
   await expect(page.locator("#text")).toHaveCSS("padding-bottom", "18px");
   await page.setViewportSize({ width: 844, height: 390 });
   await expect(page.locator("#text")).toHaveCSS("padding-bottom", "12px");
-  await page.locator("#tab-control").click();
-  await page.locator('#modifiers [data-modifier="224"]').tap();
-  await page.locator("#tab-input").click();
+  await page.locator("#text").fill("短视口测试");
+  await page.locator("#send-text").tap();
   for (const [width, height, padding] of [[390, 844, 44], [844, 390, 40], [844, 320, 12], [844, 280, 12], [844, 230, 12]]) {
     await page.setViewportSize({ width, height });
     await expect(page.locator("#input-feedback")).toBeVisible();
@@ -1531,7 +1565,8 @@ test("dry-run, connection names, suspended copy and persistent error severity ar
   await expect(page.locator("#connection-security")).toHaveText("HTTP 未加密，仅用于可信 Wi-Fi。");
   await page.locator("#settings-close").click();
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
-  await expect(page.locator("#resume-description")).toContainText("切换应用后已暂停控制");
+  await expect(page.locator("#resume-title")).toHaveText("控制已暂停");
+  await expect(page.locator("#resume-description")).toHaveText("已切到后台");
   await expect(page.locator("#notice")).toBeHidden();
   await expect(page.locator("#latency")).toHaveText("—");
   await expect(page.locator("#dry-run")).toBeHidden();
@@ -1539,12 +1574,9 @@ test("dry-run, connection names, suspended copy and persistent error severity ar
   await page.routeWebSocket("**/ws/control", (socket) => {
     socket.onMessage(() => socket.send(JSON.stringify({ kind: "error", error: "another controller is active" })));
   });
-  await page.clock.install();
   await page.locator("#reconnect").click();
-  await expect(page.locator("#notice")).toHaveAttribute("data-severity", "error");
-  await page.clock.fastForward(3500);
-  await expect(page.locator("#notice")).toBeVisible();
-  await page.locator("#notice-close").click();
+  await expect(page.locator("#resume-title")).toHaveText("连接已断开");
+  await expect(page.locator("#resume-description")).toHaveText("已有其他设备正在控制");
   await expect(page.locator("#notice")).toBeHidden();
 });
 
@@ -1670,7 +1702,7 @@ test("pairing still connects when session storage is blocked and preserves the v
   await expect(page.locator("#notice")).toContainText("无法保存配对凭证");
 });
 
-test("send actions align column-for-column with the action dock in portrait and landscape", async ({ page }) => {
+test("send actions align column-for-column with equal widths across all three columns in portrait and landscape", async ({ page }) => {
   for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport);
     const rects = await page.evaluate(() => {
@@ -1683,6 +1715,8 @@ test("send actions align column-for-column with the action dock in portrait and 
     for (let i = 0; i < 3; i++) {
       expect(Math.abs(rects.top[i].left - rects.bottom[i].left)).toBeLessThanOrEqual(1);
       expect(Math.abs(rects.top[i].width - rects.bottom[i].width)).toBeLessThanOrEqual(1);
+      expect(Math.abs(rects.top[i].width - rects.top[0].width)).toBeLessThanOrEqual(1);
+      expect(Math.abs(rects.bottom[i].width - rects.bottom[0].width)).toBeLessThanOrEqual(1);
     }
   }
 });
@@ -1722,4 +1756,103 @@ test("haptic strength preference persists and triggers intensity-scaled button v
   await page.evaluate(() => { window.__vibrations = []; });
   await page.getByRole("button", { name: "电脑回车", exact: true }).tap();
   expect(await page.evaluate(() => window.__vibrations)).toEqual([]);
+});
+
+test("rapid repeated clicks never select button icons or labels", async ({ page }) => {
+  const unselectable = await page.evaluate(() => {
+    const buttons = [...document.querySelectorAll("button")];
+    return buttons.every((btn) => {
+      const style = getComputedStyle(btn);
+      const userSelect = style.userSelect || style.webkitUserSelect;
+      const childrenOk = [...btn.querySelectorAll("*")].every((child) => {
+        const cs = getComputedStyle(child);
+        return (cs.userSelect || cs.webkitUserSelect) === "none";
+      });
+      return userSelect === "none" && childrenOk;
+    });
+  });
+  expect(unselectable).toBe(true);
+
+  const controlTab = page.locator("#tab-control");
+  await controlTab.click({ clickCount: 3 });
+  expect(await page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("");
+
+  const esc = page.locator("#panel-control button", { hasText: "Esc" });
+  await esc.click({ clickCount: 3 });
+  expect(await page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("");
+});
+
+test("right-edge touchpad scroll strip scrolls vertically with one finger and never triggers clicks", async ({ page }) => {
+  await page.locator("#tab-touchpad").click();
+  const strip = page.locator("#touchpad .touchpad-scroll");
+  await expect(strip).toBeVisible();
+  const box = await strip.boundingBox();
+  expect(box).not.toBeNull();
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchstart", [[1, cx, cy]]);
+  await expect(strip).toHaveClass(/scrolling/);
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchmove", [[1, cx + 8, cy - 40]]);
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchend", [], [[1, cx + 8, cy - 40]]);
+  await expect(strip).not.toHaveClass(/scrolling/);
+
+  await expect.poll(() => sent().filter((frame) => frame.opcode === 10).length).toBeGreaterThan(0);
+  const scrollFrames = sent().filter((frame) => frame.opcode === 10);
+  expect(scrollFrames.every((frame) => frame.delta[0] === 0 && frame.delta[1] > 0)).toBe(true);
+  expect(scrollFrames.reduce((sum, frame) => sum + frame.delta[1], 0)).toBe(60);
+
+  const beforeTapCount = sent().length;
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchstart", [[2, cx, cy]]);
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchend", [], [[2, cx, cy]]);
+  await page.waitForTimeout(50);
+  expect(sent().slice(beforeTapCount)).toEqual([]);
+
+  await page.locator("#settings-open").click();
+  await page.locator("#scroll-direction").selectOption("traditional");
+  await page.locator("#settings-close").click();
+  const beforeTraditional = sent().length;
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchstart", [[3, cx, cy]]);
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchmove", [[3, cx, cy - 40]]);
+  await touchSnapshot(page, "#touchpad .touchpad-scroll", "touchend", [], [[3, cx, cy - 40]]);
+  await expect.poll(() => sent().slice(beforeTraditional).filter((frame) => frame.opcode === 10).length).toBeGreaterThan(0);
+  const traditionalFrames = sent().slice(beforeTraditional).filter((frame) => frame.opcode === 10);
+  expect(traditionalFrames.every((frame) => frame.delta[0] === 0 && frame.delta[1] < 0)).toBe(true);
+  expect(traditionalFrames.reduce((sum, frame) => sum + frame.delta[1], 0)).toBe(-60);
+});
+
+test("haptics fall back to native iOS switch toggles and retry blocked pointerdown vibrations on click", async ({ page, browserName }) => {
+  if (browserName === "webkit") {
+    const initial = await page.evaluate(() => {
+      const sw = document.getElementById("nearby-haptic-switch");
+      return { exists: Boolean(sw?.hasAttribute("switch")), checked: Boolean(sw?.checked) };
+    });
+    expect(initial.exists).toBe(true);
+    await page.getByRole("button", { name: "电脑撤销", exact: true }).tap();
+    expect(await page.evaluate(() => document.getElementById("nearby-haptic-switch")?.checked)).toBe(!initial.checked);
+
+    await page.locator("#settings-open").click();
+    await page.locator("#haptic-strength").selectOption("off");
+    await page.locator("#settings-close").click();
+    const beforeOff = await page.evaluate(() => document.getElementById("nearby-haptic-switch")?.checked);
+    await page.getByRole("button", { name: "电脑撤销", exact: true }).tap();
+    expect(await page.evaluate(() => document.getElementById("nearby-haptic-switch")?.checked)).toBe(beforeOff);
+  } else {
+    await page.addInitScript(() => {
+      window.__vibrateCalls = [];
+      let blocked = true;
+      Object.defineProperty(navigator, "vibrate", {
+        configurable: true,
+        value: (pattern) => {
+          window.__vibrateCalls.push(pattern);
+          if (blocked) { blocked = false; return false; }
+          return true;
+        },
+      });
+    });
+    await page.reload();
+    await expect(page.locator("#controls")).toBeVisible();
+    await page.getByRole("button", { name: "电脑撤销", exact: true }).click();
+    expect(await page.evaluate(() => window.__vibrateCalls)).toEqual([14, 14]);
+  }
 });

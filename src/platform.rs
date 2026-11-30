@@ -27,6 +27,263 @@ impl Adapter for DryRun {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod cursor {
+    use std::time::{Duration, Instant};
+
+    const IDLE: Duration = Duration::from_millis(80);
+    const SYNC_INTERVAL: Duration = Duration::from_millis(16);
+    const STALL: Duration = Duration::from_millis(60);
+    const WAYPOINT_CAPACITY: usize = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    pub(super) struct Point {
+        pub(super) x: f64,
+        pub(super) y: f64,
+    }
+
+    impl Point {
+        fn distance_squared(self, other: Self) -> f64 {
+            (self.x - other.x).powi(2) + (self.y - other.y).powi(2)
+        }
+
+        fn near_segment(self, start: Self, end: Self) -> bool {
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            let length_squared = dx * dx + dy * dy;
+            let fraction = if length_squared == 0.0 {
+                0.0
+            } else {
+                (((self.x - start.x) * dx + (self.y - start.y) * dy) / length_squared)
+                    .clamp(0.0, 1.0)
+            };
+            self.distance_squared(Self {
+                x: start.x + fraction * dx,
+                y: start.y + fraction * dy,
+            }) <= 4.0
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct LastMove {
+        observed: Point,
+        posted: Point,
+        waypoints: [Point; WAYPOINT_CAPACITY],
+        waypoint_count: usize,
+        at: Instant,
+        synced: Instant,
+        stalled_since: Option<Instant>,
+    }
+
+    impl LastMove {
+        pub(super) fn new(observed: Point, now: Instant) -> Self {
+            Self {
+                observed,
+                posted: observed,
+                waypoints: [observed; WAYPOINT_CAPACITY],
+                waypoint_count: 0,
+                at: now,
+                synced: now,
+                stalled_since: None,
+            }
+        }
+
+        pub(super) fn sync_due(self, now: Instant) -> bool {
+            now.duration_since(self.synced) >= SYNC_INTERVAL
+        }
+
+        pub(super) fn reconcile(mut self, observed: Point, now: Instant) -> Self {
+            if now.duration_since(self.at) >= IDLE {
+                return Self::new(observed, now);
+            }
+
+            let ends = if self.waypoint_count == 0 {
+                std::slice::from_ref(&self.posted)
+            } else {
+                &self.waypoints[..self.waypoint_count]
+            };
+            // A reversal can overlap an earlier leg; keep pending waypoints on ambiguous reads.
+            let Some(segment) = std::iter::once(self.observed)
+                .chain(ends.iter().copied())
+                .zip(ends.iter().copied())
+                .position(|(start, end)| observed.near_segment(start, end))
+            else {
+                return Self::new(observed, now);
+            };
+            let trim = segment + usize::from(self.waypoint_count > 0 && ends[segment] == observed);
+
+            let remaining = observed.distance_squared(self.posted);
+            let previous = self.observed.distance_squared(self.posted);
+            if remaining > 64.0 && previous.sqrt() - remaining.sqrt() <= 0.5 {
+                let stalled_since = self.stalled_since.get_or_insert(self.synced);
+                if now.duration_since(*stalled_since) >= STALL {
+                    return Self::new(observed, now);
+                }
+            } else {
+                self.stalled_since = None;
+            }
+            if trim != 0 {
+                self.waypoints.copy_within(trim..self.waypoint_count, 0);
+                self.waypoint_count -= trim;
+            }
+            self.observed = observed;
+            self.synced = now;
+            self
+        }
+
+        pub(super) fn advance(&mut self, x: i16, y: i16, now: Instant) -> Point {
+            self.posted.x += f64::from(x);
+            self.posted.y += f64::from(y);
+            if self.waypoint_count == WAYPOINT_CAPACITY {
+                self.waypoints.copy_within(1.., 0);
+                self.waypoint_count -= 1;
+            }
+            self.waypoints[self.waypoint_count] = self.posted;
+            self.waypoint_count += 1;
+            self.at = now;
+            self.posted
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn point(x: f64, y: f64) -> Point {
+            Point { x, y }
+        }
+
+        #[test]
+        fn rapid_moves_skip_reads_and_keep_prediction_during_partial_catch_up() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(20, 10, now);
+            let quick = now + Duration::from_millis(8);
+            assert!(!prediction.sync_due(quick));
+            prediction.advance(20, 10, quick);
+            let sync = now + SYNC_INTERVAL;
+            assert!(prediction.sync_due(sync));
+            let mut prediction = prediction.reconcile(point(20.0, 10.0), sync);
+            assert_eq!(prediction.advance(10, 5, sync), point(50.0, 25.0));
+        }
+
+        #[test]
+        fn partial_catch_up_around_a_corner_keeps_the_prediction() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(20, 0, now);
+            prediction.advance(0, 20, now + Duration::from_millis(4));
+
+            let sync = now + SYNC_INTERVAL;
+            let mut prediction = prediction.reconcile(point(20.0, 0.0), sync);
+            assert_eq!(prediction.advance(0, 5, sync), point(20.0, 25.0));
+        }
+
+        #[test]
+        fn delayed_catch_up_does_not_undo_an_aiming_reversal() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(15, 0, now);
+            prediction.advance(-15, 0, now + Duration::from_millis(4));
+
+            let sync = now + SYNC_INTERVAL;
+            let prediction = prediction.reconcile(point(0.0, 0.0), sync);
+            let caught_up = sync + SYNC_INTERVAL;
+            let mut prediction = prediction.reconcile(point(15.0, 0.0), caught_up);
+            assert_eq!(prediction.advance(1, 0, caught_up), point(1.0, 0.0));
+        }
+
+        #[test]
+        fn physical_mouse_jump_on_the_chord_but_off_the_path_resyncs() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(20, 0, now);
+            prediction.advance(0, 20, now + Duration::from_millis(4));
+
+            let sync = now + SYNC_INTERVAL;
+            let mut prediction = prediction.reconcile(point(10.0, 10.0), sync);
+            assert_eq!(prediction.advance(1, 0, sync), point(11.0, 10.0));
+        }
+
+        #[test]
+        fn catch_up_discards_waypoints_behind_the_observation() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(20, 0, now);
+            prediction.advance(0, 20, now);
+
+            let sync = now + SYNC_INTERVAL;
+            let prediction = prediction.reconcile(point(20.0, 12.0), sync);
+            assert_eq!(prediction.posted, point(20.0, 20.0));
+
+            let jump = sync + SYNC_INTERVAL;
+            let mut prediction = prediction.reconcile(point(20.0, 0.0), jump);
+            assert_eq!(prediction.advance(1, 0, jump), point(21.0, 0.0));
+        }
+
+        #[test]
+        fn overflowing_the_waypoint_history_drops_the_oldest_turn() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(0, 20, now);
+            for _ in 0..8 {
+                prediction.advance(20, 0, now);
+            }
+
+            let sync = now + SYNC_INTERVAL;
+            let mut recent = prediction.reconcile(point(20.0, 20.0), sync);
+            assert_eq!(recent.advance(1, 0, sync), point(161.0, 20.0));
+
+            let mut dropped = prediction.reconcile(point(0.0, 20.0), sync);
+            assert_eq!(dropped.advance(1, 0, sync), point(1.0, 20.0));
+        }
+
+        #[test]
+        fn physical_mouse_motion_outside_the_trajectory_resyncs() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(30, 0, now);
+            let sync = now + SYNC_INTERVAL;
+            for observed in [point(0.0, 8.0), point(-8.0, 0.0)] {
+                let mut actual = prediction.reconcile(observed, sync);
+                assert_eq!(
+                    actual.advance(1, 0, sync),
+                    point(observed.x + 1.0, observed.y)
+                );
+            }
+        }
+
+        #[test]
+        fn idle_resyncs_even_if_observation_is_on_the_trajectory() {
+            let now = Instant::now();
+            let mut prediction = LastMove::new(point(0.0, 0.0), now);
+            prediction.advance(30, 0, now);
+            let resume = now + IDLE;
+            let mut prediction = prediction.reconcile(point(12.0, 0.0), resume);
+            assert_eq!(prediction.advance(1, 0, resume), point(13.0, 0.0));
+        }
+
+        #[test]
+        fn repeated_screen_edge_clamps_cannot_drift() {
+            let now = Instant::now();
+            let edge = point(100.0, 0.0);
+            let mut prediction = LastMove::new(edge, now);
+            prediction.advance(10, 0, now);
+            for sample in 1..=12 {
+                let sync = now + SYNC_INTERVAL * sample;
+                prediction = prediction.reconcile(edge, sync);
+                let posted = prediction.advance(10, 0, sync);
+                if sample % 4 == 0 {
+                    assert_eq!(posted, point(110.0, 0.0));
+                } else {
+                    assert!(posted.x <= 140.0);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::{
@@ -37,15 +294,10 @@ mod native {
 
     use anyhow::{Result, bail, ensure};
 
+    use super::cursor::{LastMove, Point};
     use crate::input::{Adapter, Pointer};
 
     type Event = *mut c_void;
-
-    #[repr(C)]
-    struct Point {
-        x: f64,
-        y: f64,
-    }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
@@ -182,11 +434,13 @@ mod native {
         }
         Ok(Box::new(Mac {
             caps_lock: unsafe { CGEventSourceFlagsState(1) } & (1 << 16) != 0,
+            last_move: None,
         }))
     }
 
     struct Mac {
         caps_lock: bool,
+        last_move: Option<LastMove>,
     }
 
     fn location() -> Result<Point> {
@@ -309,9 +563,13 @@ mod native {
         fn pointer(&mut self, action: Pointer, modifiers: u8) -> Result<()> {
             let event = match action {
                 Pointer::Move { x, y, buttons } => {
-                    let mut point = location()?;
-                    point.x += f64::from(x);
-                    point.y += f64::from(y);
+                    let now = Instant::now();
+                    let mut prediction = match self.last_move {
+                        Some(last) if last.sync_due(now) => last.reconcile(location()?, now),
+                        Some(last) => last,
+                        None => LastMove::new(location()?, now),
+                    };
+                    let point = prediction.advance(x, y, now);
                     let (kind, button) = if buttons & 1 != 0 {
                         (6, 0)
                     } else if buttons & 2 != 0 {
@@ -324,6 +582,7 @@ mod native {
                     let event =
                         unsafe { CGEventCreateMouseEvent(ptr::null_mut(), kind, point, button) };
                     ensure!(!event.is_null(), "cannot create pointer movement");
+                    self.last_move = Some(prediction);
                     unsafe {
                         CGEventSetIntegerValueField(event, 4, i64::from(x));
                         CGEventSetIntegerValueField(event, 5, i64::from(y));
@@ -335,6 +594,7 @@ mod native {
                     down,
                     count,
                 } => {
+                    self.last_move = None;
                     let kind = match (button, down) {
                         (1, true) => 1,
                         (1, false) => 2,
@@ -358,15 +618,25 @@ mod native {
                     }
                     event
                 }
-                Pointer::Scroll { x, y } => unsafe {
-                    CGEventCreateScrollWheelEvent(
-                        ptr::null_mut(),
-                        0,
-                        2,
-                        -i32::from(y),
-                        -i32::from(x),
-                    )
-                },
+                Pointer::Scroll { x, y } => {
+                    self.last_move = None;
+                    let event = unsafe {
+                        CGEventCreateScrollWheelEvent(
+                            ptr::null_mut(),
+                            0,
+                            2,
+                            -i32::from(y),
+                            -i32::from(x),
+                        )
+                    };
+                    ensure!(!event.is_null(), "cannot create scroll event");
+                    unsafe {
+                        CGEventSetIntegerValueField(event, 88, 1);
+                        CGEventSetIntegerValueField(event, 96, -i64::from(y));
+                        CGEventSetIntegerValueField(event, 97, -i64::from(x));
+                    }
+                    event
+                }
             };
             post(event, modifiers, self.caps_lock)
         }

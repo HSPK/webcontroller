@@ -1,14 +1,15 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use url::Url;
 
 use crate::{
-    input::InputHandle,
+    input::{INPUT_TIMEOUT, InputHandle, InputSession},
     protocol::{Command, Frame, MAX_FRAME_BYTES},
-    server::Ack,
+    server::{ACK_QUEUE, PendingAck, WS_WRITE_BUFFER, write_acks},
 };
 
 pub async fn run(server: Url, token: String, input: InputHandle, dry_run: bool) -> Result<()> {
@@ -38,20 +39,22 @@ pub async fn run(server: Url, token: String, input: InputHandle, dry_run: bool) 
     let mut delay = Duration::from_millis(500);
     loop {
         tracing::info!(server = %server, "connecting daemon");
-        let connection = connect(&endpoint, &token, &input, dry_run);
-        tokio::select! {
-            result = connection => {
-                if let Err(error) = result {
-                    tracing::warn!(%error, "daemon disconnected; no input will be replayed");
-                }
-            }
-            result = crate::shutdown_signal() => {
-                result.context("shutdown signal handler failed")?;
-                input.execute(Command::Release).await?;
-                return Ok(());
-            }
+        let session = Arc::new(InputSession::default());
+        let connection = connect(&endpoint, &token, &input, dry_run, &session);
+        let (disconnected, shutdown) = tokio::select! {
+            result = connection => (result.err(), None),
+            result = crate::shutdown_signal() => (None, Some(result)),
+        };
+        session.cancel();
+        if let Some(error) = disconnected {
+            tracing::warn!(%error, "daemon disconnected; no input will be replayed");
         }
-        if let Err(error) = input.execute(Command::Release).await {
+        let released = input.execute(Command::Release).await;
+        if let Some(result) = shutdown {
+            result.context("shutdown signal handler failed")?;
+            return released;
+        }
+        if let Err(error) = released {
             tracing::error!(%error, "daemon disconnect cleanup failed");
         }
         tokio::select! {
@@ -65,9 +68,15 @@ pub async fn run(server: Url, token: String, input: InputHandle, dry_run: bool) 
     }
 }
 
-async fn connect(endpoint: &Url, token: &str, input: &InputHandle, dry_run: bool) -> Result<()> {
+async fn connect(
+    endpoint: &Url,
+    token: &str,
+    input: &InputHandle,
+    dry_run: bool,
+    session: &Arc<InputSession>,
+) -> Result<()> {
     let config = WebSocketConfig::default()
-        .write_buffer_size(0)
+        .write_buffer_size(WS_WRITE_BUFFER)
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
     let (mut socket, _) = tokio::time::timeout(
@@ -99,42 +108,39 @@ async fn connect(endpoint: &Url, token: &str, input: &InputHandle, dry_run: bool
     );
     tracing::info!("daemon authenticated");
     input.execute(Command::Release).await?;
-    let mut last_sequence = 0_u32;
-    loop {
-        let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
-            .await
-            .context("server transport timeout")?
-            .context("server disconnected")??;
-        let bytes = match message {
-            Message::Binary(bytes) => bytes,
-            Message::Ping(bytes) => {
-                socket.send(Message::Pong(bytes)).await?;
-                continue;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ack_tx, ack_rx) = mpsc::channel(ACK_QUEUE);
+    let read = async {
+        let mut last_sequence = 0_u32;
+        loop {
+            let permit = ack_tx.reserve().await.context("ACK writer stopped")?;
+            let message = tokio::time::timeout(Duration::from_secs(3), ws_rx.next())
+                .await
+                .context("server transport timeout")?
+                .context("server disconnected")??;
+            let bytes = match message {
+                Message::Binary(bytes) => bytes,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(_) => return Ok(()),
+                _ => bail!("unexpected server message"),
+            };
+            let frame = Frame::decode(&bytes)?;
+            ensure!(
+                last_sequence.checked_add(1) == Some(frame.sequence),
+                "invalid server sequence"
+            );
+            last_sequence = frame.sequence;
+            let submitted = input.submit_scoped(frame.command, session);
+            let failed = submitted.is_err();
+            permit.send(PendingAck::new(frame.sequence, submitted, INPUT_TIMEOUT));
+            if failed {
+                return std::future::pending().await;
             }
-            Message::Pong(_) => continue,
-            Message::Close(_) => break,
-            _ => bail!("unexpected server message"),
-        };
-        let frame = Frame::decode(&bytes)?;
-        ensure!(
-            last_sequence.checked_add(1) == Some(frame.sequence),
-            "invalid server sequence"
-        );
-        last_sequence = frame.sequence;
-        let result = input.execute(frame.command).await;
-        let ack = Ack {
-            kind: "ack".into(),
-            sequence: frame.sequence,
-            ok: result.is_ok(),
-            error: result.as_ref().err().map(ToString::to_string),
-        };
-        tokio::time::timeout(
-            Duration::from_millis(900),
-            socket.send(Message::Text(serde_json::to_string(&ack)?.into())),
-        )
-        .await
-        .context("daemon ACK send timed out")??;
-        result?;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = write_acks(&mut ws_tx, ack_rx, session, |text| Message::Text(text.into())) => result,
+        result = read => result,
     }
-    Ok(())
 }

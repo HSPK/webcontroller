@@ -117,7 +117,7 @@ export class Pairing {
       if (!response.ok) {
         const detail = await response.text();
         throw new Error(response.status === 429 ? "too many pairing attempts"
-          : response.status === 401 ? "pairing link expired, used, or invalid" : errorMessage(detail));
+          : response.status === 401 ? "pairing link used or invalid" : errorMessage(detail));
       }
       const result: unknown = await response.json();
       if (typeof result !== "object" || result === null || !("token" in result)
@@ -126,7 +126,7 @@ export class Pairing {
       this.link.value = "";
       this.controller.connect(result.token);
     } catch (error) {
-      this.notice.report(abort.signal.aborted ? new Error("配对请求超时，请检查电脑端与网络后重试") : error);
+      this.notice.report(abort.signal.aborted ? new Error("配对超时，请重试") : error);
     } finally {
       clearTimeout(timeout);
       this.submitting = false;

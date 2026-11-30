@@ -12,7 +12,7 @@
   --warning: #d3b075;
   --danger: #d98e89;
   --bar-max: 420px;
-  --bar-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr);
+  --bar-columns: repeat(3, minmax(0, 1fr));
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
 }
 
@@ -23,6 +23,7 @@ html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; overscroll-
 body { position: fixed; inset: 0; background: var(--bg); color: var(--text); -webkit-tap-highlight-color: transparent; }
 button, input, textarea, select { font: inherit; }
 button {
+  position: relative;
   min-width: 0;
   min-height: 44px;
   padding: 8px;
@@ -37,6 +38,20 @@ button {
   letter-spacing: .01em;
   box-shadow: inset 0 1px 0 #ffffff0d, 0 1px 2px #00000040;
   touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+.haptic-switch { position: absolute; top: 0; left: 0; width: 1px; height: 1px; margin: 0; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+input.haptic-switch { visibility: hidden; }
+[data-haptic-trigger] { position: absolute; inset: 0; touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+:root[data-haptic="off"] [data-haptic-trigger], button:disabled > [data-haptic-trigger] { display: none; }
+button * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
 }
 button:disabled { color: #5f6876; background: #14171d; border-color: #ffffff08; box-shadow: none; cursor: not-allowed; }
 button:active:not(:disabled), button.pressed { color: #f4f8ff; background: #283344; border-color: #7c97bc; box-shadow: inset 0 1px 3px #00000048; }
@@ -70,11 +85,11 @@ svg { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColo
 .status-dot[data-state="connecting"] { animation: connection-pulse 1.6s ease-in-out infinite; }
 @keyframes connection-pulse { 50% { opacity: .4; } }
 .demo-badge { position: absolute; bottom: 0; left: 8px; padding: 0 3px; border-radius: 3px; color: #b6c4d6; background: #222c38; font-size: 8px; line-height: 12px; letter-spacing: .08em; }
-.release { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 44px; padding: 0 10px; white-space: nowrap; color: var(--muted); background: transparent; border-color: transparent; box-shadow: none; }
+.release { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-height: 44px; padding: 0 10px; white-space: nowrap; color: var(--muted); background: transparent; border-color: transparent; box-shadow: none; }
 .release svg { width: 17px; height: 17px; }
-.release-count { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
+.release-count { font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1; opacity: .88; }
 .release::before { content: ""; position: absolute; left: -4px; top: 12px; height: 20px; width: 1px; background: #ffffff14; }
-.release.holding { color: #ebd09b; background: linear-gradient(180deg, #352b1c 0%, #2a2216 100%); border-color: #7c643c; box-shadow: inset 0 1px 0 #ffffff14, 0 1px 3px #00000040; }
+.release.holding { color: #c4b28f; background: #c4b28f10; border-color: #c4b28f22; box-shadow: none; }
 .icon-button { position: relative; min-width: 44px; min-height: 44px; border-color: transparent; background: transparent; box-shadow: none; color: var(--muted); font-size: 22px; display: grid; place-items: center; }
 #controls { grid-row: 2; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) 46px; gap: 8px; }
 #controls:is([data-mode="keyboard"], [data-mode="remote"]) { grid-template-rows: minmax(0, 1fr); gap: 0; }
@@ -96,8 +111,6 @@ svg { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColo
 .text-count { position: absolute; z-index: 2; top: 8px; left: 8px; padding: 4px 6px; border-radius: 6px; background: var(--surface); color: #ffc0b7; font: 10px ui-monospace, monospace; pointer-events: none; }
 .input-feedback { position: absolute; z-index: 2; bottom: 5px; left: 6px; right: 6px; min-height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: 5px; background: #171d26f5; color: #afc0d5; font-size: 11px; pointer-events: none; }
 #input-feedback-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.input-feedback[data-held="true"] { color: #e2c08a; background: #29251ff5; }
-#input-release { flex-shrink: 0; margin-left: auto; min-height: 32px; padding: 3px 8px; color: #e2c08a; background: transparent; border-color: #685638; box-shadow: none; pointer-events: auto; font-size: 11px; }
 textarea, input, select { border: 1px solid #ffffff12; border-radius: 12px; background: #15181e; color: var(--text); font-size: 16px; }
 textarea { display: block; width: 100%; height: 100%; min-height: 0; padding: 18px; resize: none; font-weight: 400; line-height: 1.75; caret-color: var(--accent); overscroll-behavior: contain; scroll-padding: 18px; box-shadow: none; }
 .input-surface[data-feedback="true"] textarea { padding-bottom: 44px; scroll-padding-bottom: 44px; }
@@ -179,11 +192,19 @@ button[data-modifier][aria-pressed="true"]::after { content: ""; position: absol
 .mini-touchpad { min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) 44px; gap: 6px; }
 .touchpad-panel { display: grid; grid-template-rows: minmax(0, 1fr) 44px; gap: 6px; }
 .touchpad { position: relative; min-height: 0; border: 1px solid #ffffff16; border-radius: 14px; background-color: #151920; background-image: radial-gradient(#ffffff09 .6px, transparent .8px); background-size: 12px 12px; box-shadow: inset 0 1px 0 #ffffff08, inset 0 2px 10px #00000040; touch-action: none; user-select: none; -webkit-user-select: none; overscroll-behavior: none; }
-.touchpad::before { content: ""; position: absolute; inset: 9px; border: 1px solid #ffffff06; border-radius: 7px; pointer-events: none; }
-.touchpad::after { content: ""; position: absolute; left: calc(50% - 7px); top: calc(50% - 7px); width: 14px; height: 14px; background: linear-gradient(#617086, #617086) center / 1px 14px no-repeat, linear-gradient(#617086, #617086) center / 14px 1px no-repeat; opacity: .5; pointer-events: none; }
+.touchpad::before { content: ""; position: absolute; inset: 9px 54px 9px 9px; border: 1px solid #ffffff06; border-radius: 7px; pointer-events: none; }
+.touchpad::after { content: ""; position: absolute; left: calc((100% - 52px) / 2 - 7px); top: calc(50% - 7px); width: 14px; height: 14px; background: linear-gradient(#617086, #617086) center / 1px 14px no-repeat, linear-gradient(#617086, #617086) center / 14px 1px no-repeat; opacity: .5; pointer-events: none; }
 .touchpad[aria-disabled="true"] { opacity: .4; }
 .touchpad.dragging, .input-pointer-layer.dragging { border-color: #8eabc9; }
 .touchpad.dragging::before { border-color: #617e9a80; }
+.touchpad-scroll { position: absolute; z-index: 2; top: 0; right: 0; bottom: 0; width: 52px; border-radius: 0 14px 14px 0; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: ns-resize; }
+.touchpad-scroll::before { content: ""; position: absolute; top: 9px; bottom: 9px; left: 6px; right: 9px; border-radius: 9px; background: linear-gradient(180deg, #1d232d 0%, #171c24 100%); border: 1px solid #ffffff16; box-shadow: inset 0 1px 0 #ffffff0c, inset 0 2px 5px #00000040; }
+.touchpad-scroll::after { content: ""; position: absolute; top: 50%; left: calc(50% - 1.5px); width: 14px; height: 30px; transform: translate(-50%, -50%); background: repeating-linear-gradient(180deg, #ffffff38 0 2px, transparent 2px 7px); border-radius: 1px; }
+.touchpad-scroll.scrolling::before { background: linear-gradient(180deg, #253143 0%, #1d2736 100%); border-color: #9cb7d855; }
+.touchpad-scroll.scrolling::after { height: 42px; background: repeating-linear-gradient(180deg, #b8d2f0b0 0 2px, transparent 2px 7px); }
+.input-pointer-layer .touchpad-scroll { top: 38px; right: 0; bottom: 0; width: 52px; border-radius: 0 0 12px 0; }
+.input-pointer-layer .touchpad-scroll::before { top: 4px; bottom: 9px; left: 6px; right: 9px; }
+.touchpad[aria-disabled="true"] .touchpad-scroll, .input-pointer-layer[aria-disabled="true"] .touchpad-scroll { opacity: .4; }
 .mouse-buttons { width: min(100%, var(--bar-max)); justify-self: center; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .mouse-buttons button { min-height: 0; padding: 4px; font-size: 12px; color: #b8c2d0; touch-action: none; user-select: none; -webkit-user-select: none; }
 .mouse-buttons button.pressed { color: #f4f8ff; }

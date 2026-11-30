@@ -15,7 +15,7 @@ function keyButton([label, usage, units = 1, shifted]: Key): HTMLButtonElement {
   const special: Record<number, readonly [string, string]> = {
     40: ["回车", "M20 5v8H4m5-5-5 5 5 5"],
     88: ["数字键盘回车", "M20 5v8H4m5-5-5 5 5 5"],
-    42: ["退格", "M9 5h11v14H9l-7-7 7-7Zm4 4 5 6m0-6-5 6"],
+    42: ["退格", "M10 5a2 2 0 0 0-1.34.52L2.33 11.26a1 1 0 0 0 0 1.48l6.33 5.74A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2ZM12.5 9.5l5 5m0-5-5 5"],
     225: ["Shift", "m3 12 9-9 9 9h-5v9H8v-9H3Z"],
     229: ["右 Shift", "m3 12 9-9 9 9h-5v9H8v-9H3Z"],
   };

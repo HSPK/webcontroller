@@ -23,7 +23,7 @@
         <button id="tab-keyboard" role="tab" aria-label="键盘" aria-controls="panel-keyboard" aria-selected="false" tabindex="-1" data-mode="keyboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg><span>键盘</span></button>
         <button id="tab-aux" role="tab" aria-label="导航和数字键盘" aria-controls="panel-aux" aria-selected="false" tabindex="-1" data-mode="aux"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M8 6h8M8 10h.01M12 10h.01M16 10h.01M8 14h.01M12 14h.01M16 14h.01M8 18h4M16 18h.01"/></svg><span>数字</span></button>
         <button id="tab-touchpad" role="tab" aria-label="触控板" aria-controls="panel-touchpad" aria-selected="false" tabindex="-1" data-mode="touchpad"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M3 16h18M12 16v5"/></svg><span>指针</span></button>
-        <button id="tab-control" role="tab" aria-label="快捷键" aria-controls="panel-control" aria-selected="false" tabindex="-1" data-mode="control"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v10a3 3 0 1 0 3 3H6a3 3 0 1 0 3 3V7Z"/></svg><span>快捷</span></button>
+        <button id="tab-control" role="tab" aria-label="快捷键" aria-controls="panel-control" aria-selected="false" tabindex="-1" data-mode="control"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg><span>快捷</span></button>
         <button id="tab-remote" role="tab" aria-label="电视遥控器" aria-controls="panel-remote" aria-selected="false" tabindex="-1" data-mode="remote"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="5"/><circle cx="12" cy="9" r="3"/><path d="M10 16h4M10 19h4"/></svg><span>遥控</span></button>
       </nav>
       <button id="release" class="release" disabled title="释放所有按键" aria-label="释放所有按键"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg><span id="release-count" class="release-count" hidden></span></button>
@@ -52,8 +52,8 @@
     </section>
 
     <section id="resume" class="connect-screen" tabindex="-1" aria-labelledby="resume-title" hidden>
-      <h1 id="resume-title">控制已暂停</h1>
-      <p id="resume-description">连接已断开，重新连接后可继续控制；不会重放之前的输入。</p>
+      <h1 id="resume-title">连接已断开</h1>
+      <p id="resume-description">请重新连接</p>
       <div class="resume-actions">
         <button id="reconnect" class="primary">重新连接</button>
         <button id="repair">重新配对</button>
@@ -66,12 +66,11 @@
           <label for="text" class="sr-only">发送到电脑的文本</label>
           <div id="input-surface" class="input-surface" data-pointer="false">
             <textarea id="text" rows="2" placeholder="输入…" maxlength="16384" enterkeyhint="enter" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
-            <div id="input-touchpad" class="input-pointer-layer" role="application" tabindex="-1" aria-label="输入区触控板" hidden></div>
+            <div id="input-touchpad" class="input-pointer-layer" role="application" tabindex="-1" aria-label="输入区触控板" hidden><div class="touchpad-scroll" aria-label="单指滚动条" title="上下滑动滚动屏幕"></div></div>
             <span id="pointer-badge" class="pointer-badge" aria-hidden="true" hidden><svg viewBox="0 0 24 24"><path d="m5 3 14 10-7 1-3 7-4-18Z"/></svg>指针模式</span>
             <span id="text-count" class="text-count" hidden>0 B</span>
             <div id="input-feedback" class="input-feedback" hidden>
               <span id="input-feedback-text"></span>
-              <button id="input-release" aria-label="松开所有按键" hidden>松开</button>
             </div>
           </div>
           <span id="input-result" class="sr-only" role="status" aria-live="polite"></span>
@@ -110,7 +109,7 @@
 
         <section id="panel-keyboard" class="keyboard-panel" role="tabpanel" aria-labelledby="tab-keyboard" data-panel="keyboard" hidden>
           <div class="mini-touchpad">
-            <div id="keyboard-touchpad" class="touchpad" role="application" tabindex="0" aria-label="键盘上方触控板"></div>
+            <div id="keyboard-touchpad" class="touchpad" role="application" tabindex="0" aria-label="键盘上方触控板"><div class="touchpad-scroll" aria-label="单指滚动条" title="上下滑动滚动屏幕"></div></div>
             <div class="mouse-buttons"><button data-mouse="1" aria-label="左键，按住拖拽">左键</button><button data-mouse="2">右键</button></div>
           </div>
           <div id="full-keyboard"></div>
@@ -121,7 +120,7 @@
         </section>
 
         <section id="panel-touchpad" class="touchpad-panel" role="tabpanel" aria-labelledby="tab-touchpad" data-panel="touchpad" hidden>
-          <div id="touchpad" class="touchpad" role="application" tabindex="0" aria-label="电脑触控板"></div>
+          <div id="touchpad" class="touchpad" role="application" tabindex="0" aria-label="电脑触控板"><div class="touchpad-scroll" aria-label="单指滚动条" title="上下滑动滚动屏幕"></div></div>
           <div class="mouse-buttons">
             <button data-mouse="1" aria-label="左键，按住拖拽">左键</button>
             <button id="mouse-double" data-mouse-click="double">双击</button>
@@ -162,7 +161,7 @@
 
       <nav class="action-dock" aria-label="电脑常用操作">
         <button data-shortcut="undo" class="undo" aria-label="电脑撤销" title="撤销"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 10H4V5m0 5 4-4a7 7 0 1 1-1 10"/></svg></button>
-        <button data-key="42" aria-label="电脑退格" title="退格"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5h11v14H9l-7-7 7-7Zm4 4 5 6m0-6-5 6"/></svg></button>
+        <button data-key="42" aria-label="电脑退格" title="退格"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 5a2 2 0 0 0-1.34.52L2.33 11.26a1 1 0 0 0 0 1.48l6.33 5.74A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2ZM12.5 9.5l5 5m0-5-5 5"/></svg></button>
         <button data-key="40" class="enter" aria-label="电脑回车" title="回车"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v8H4m5-5-5 5 5 5"/></svg></button>
       </nav>
     </div>

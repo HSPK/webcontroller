@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -18,17 +18,24 @@ use axum::{
     routing::{get, post},
     serve::ListenerExt,
 };
-use futures_util::SinkExt;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::{
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::Instant as TokioInstant,
+};
 use url::Url;
 
 use crate::{
-    input::{InputHandle, LEASE},
+    input::{INPUT_TIMEOUT, InputHandle, InputSession, LEASE},
     protocol::{Command, Frame, MAX_FRAME_BYTES},
 };
 
-const IO_TIMEOUT: Duration = Duration::from_millis(900);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_millis(900);
+// The ACK writer can hold one request outside the queue.
+pub(crate) const ACK_QUEUE: usize = 31;
+const RELAY_WINDOW: usize = 16;
+pub(crate) const WS_WRITE_BUFFER: usize = 4096;
 
 pub fn secret() -> Result<String> {
     let mut bytes = [0; 32];
@@ -58,7 +65,6 @@ pub struct Settings {
 struct Pairing {
     reusable: bool,
     ticket: Option<String>,
-    expires: Instant,
     credential: Option<String>,
     attempts: u32,
     window: Instant,
@@ -68,25 +74,87 @@ struct Owner {
     id: String,
     last_seen: Instant,
     sequence: u32,
+    session: Arc<InputSession>,
+    backend: Backend,
 }
 
-pub struct RemoteRequest {
-    pub command: Command,
-    pub reply: oneshot::Sender<Result<()>>,
+struct RemoteRequest {
+    command: Command,
+    reply: oneshot::Sender<Result<()>>,
+    session: Option<Arc<InputSession>>,
 }
 
 struct RemoteLink {
-    id: String,
     sender: mpsc::Sender<RemoteRequest>,
+    closing: watch::Sender<bool>,
     platform: String,
     dry_run: bool,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Local(InputHandle),
+    Relay(Arc<RemoteLink>),
+}
+
+impl Backend {
+    fn submit(
+        &self,
+        command: Command,
+        session: Option<&Arc<InputSession>>,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        match self {
+            Self::Local(input) => match session {
+                Some(session) => input.submit_scoped(command, session),
+                None => input.submit(command),
+            },
+            Self::Relay(remote) => {
+                ensure!(!*remote.closing.borrow(), "computer daemon is offline");
+                let (reply, result) = oneshot::channel();
+                remote
+                    .sender
+                    .try_send(RemoteRequest {
+                        command,
+                        reply,
+                        session: session.cloned(),
+                    })
+                    .context("daemon queue unavailable")?;
+                Ok(result)
+            }
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        match self {
+            Self::Local(_) => INPUT_TIMEOUT,
+            Self::Relay(_) => IO_TIMEOUT,
+        }
+    }
+
+    async fn release(&self) -> Result<()> {
+        // The unscoped release is queued behind any command already applying or on the wire.
+        let result = async {
+            tokio::time::timeout(self.timeout(), self.submit(Command::Release, None)?)
+                .await
+                .context("input release timed out; result is uncertain")?
+                .context("input backend disconnected")?
+        }
+        .await;
+        if result.is_err()
+            && let Self::Relay(remote) = self
+        {
+            remote.closing.send_replace(true);
+        }
+        result
+    }
 }
 
 struct App {
     pairing: Mutex<Pairing>,
     owner: Mutex<Option<Owner>>,
+    owner_lifecycle: Mutex<()>,
     local: Option<InputHandle>,
-    remote: Mutex<Option<RemoteLink>>,
+    remote: Mutex<Option<Arc<RemoteLink>>>,
     daemon_token: String,
     hosts: HashSet<String>,
     dry_run: bool,
@@ -94,32 +162,58 @@ struct App {
 }
 
 impl App {
-    async fn execute(&self, command: Command) -> Result<()> {
-        if let Some(input) = &self.local {
-            return input.execute(command).await;
+    async fn backend(&self) -> Result<Backend> {
+        match &self.local {
+            Some(input) => Ok(Backend::Local(input.clone())),
+            None => self
+                .remote
+                .lock()
+                .await
+                .as_ref()
+                .filter(|remote| !*remote.closing.borrow())
+                .cloned()
+                .map(Backend::Relay)
+                .context("computer daemon is offline"),
         }
-        let sender = self
-            .remote
-            .lock()
-            .await
-            .as_ref()
-            .context("computer daemon is offline")?
-            .sender
-            .clone();
-        let (reply, result) = oneshot::channel();
-        sender
-            .try_send(RemoteRequest { command, reply })
-            .context("daemon queue unavailable")?;
-        tokio::time::timeout(IO_TIMEOUT, result)
-            .await
-            .context("daemon timed out; result is uncertain")?
-            .context("daemon disconnected; result is uncertain")?
     }
 
-    async fn release(&self) {
-        if let Err(error) = self.execute(Command::Release).await {
+    async fn claim_owner(&self, id: &str) -> Result<(Backend, Arc<InputSession>, Instant)> {
+        let _lifecycle = self.owner_lifecycle.lock().await;
+        ensure!(!*self.stopping.borrow(), "server is shutting down");
+        ensure!(
+            self.owner.lock().await.is_none(),
+            "another controller is active"
+        );
+        let backend = self.backend().await?;
+        backend.release().await?;
+        let now = Instant::now();
+        let session = Arc::new(InputSession::default());
+        session.renew(now);
+        *self.owner.lock().await = Some(Owner {
+            id: id.into(),
+            last_seen: now,
+            sequence: 0,
+            session: session.clone(),
+            backend: backend.clone(),
+        });
+        Ok((backend, session, now + LEASE))
+    }
+
+    async fn release_owner(&self, matches: impl FnOnce(&Owner) -> bool) -> bool {
+        let _lifecycle = self.owner_lifecycle.lock().await;
+        let owner = {
+            let mut slot = self.owner.lock().await;
+            if !slot.as_ref().is_some_and(matches) {
+                return false;
+            }
+            let owner = slot.take().unwrap();
+            owner.session.cancel();
+            owner
+        };
+        if let Err(error) = owner.backend.release().await {
             tracing::error!(%error, "release failed; native watchdog remains active");
         }
+        true
     }
 }
 
@@ -171,12 +265,12 @@ pub async fn serve(settings: Settings) -> Result<()> {
         pairing: Mutex::new(Pairing {
             reusable,
             ticket: Some(ticket.clone()),
-            expires: Instant::now() + Duration::from_secs(300),
             credential: None,
             attempts: 0,
             window: Instant::now(),
         }),
         owner: Mutex::new(None),
+        owner_lifecycle: Mutex::new(()),
         local: settings.backend,
         remote: Mutex::new(None),
         daemon_token: settings.daemon_token,
@@ -228,7 +322,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
             "Custom key enabled: reusable pairing, no expiry. This link grants keyboard access; do not share it."
         );
     } else {
-        println!("Pair once within 5 minutes. This link grants keyboard access; do not share it.");
+        println!("Pair once (no expiry). This link grants keyboard access; do not share it.");
     }
     for url in &urls {
         println!("PAIR_URL={url}#{fragment}");
@@ -255,13 +349,14 @@ pub async fn serve(settings: Settings) -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
             interval.tick().await;
-            let mut owner = monitor_state.owner.lock().await;
-            if owner
+            let expired = |owner: &Owner| owner.last_seen.elapsed() >= LEASE;
+            let has_expired = monitor_state
+                .owner
+                .lock()
+                .await
                 .as_ref()
-                .is_some_and(|owner| owner.last_seen.elapsed() >= LEASE)
-            {
-                *owner = None;
-                monitor_state.release().await;
+                .is_some_and(expired);
+            if has_expired && monitor_state.release_owner(expired).await {
                 tracing::warn!("controller lease expired; held keys released");
             }
         }
@@ -279,10 +374,8 @@ pub async fn serve(settings: Settings) -> Result<()> {
         if let Err(error) = crate::shutdown_signal().await {
             tracing::error!(%error, "shutdown signal handler failed");
         }
-        let _ = shutdown_state.stopping.send(true);
-        let mut owner = shutdown_state.owner.lock().await;
-        *owner = None;
-        shutdown_state.release().await;
+        shutdown_state.stopping.send_replace(true);
+        shutdown_state.release_owner(|_| true).await;
     })
     .await;
     monitor.abort();
@@ -403,17 +496,12 @@ async fn pair(
     if pairing.attempts > 10 {
         return (StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts").into_response();
     }
-    if (!pairing.reusable && pairing.expires <= Instant::now())
-        || !pairing
-            .ticket
-            .as_ref()
-            .is_some_and(|ticket| same_secret(ticket, &request.ticket))
+    if !pairing
+        .ticket
+        .as_ref()
+        .is_some_and(|ticket| same_secret(ticket, &request.ticket))
     {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "pairing link expired, used, or invalid",
-        )
-            .into_response();
+        return (StatusCode::UNAUTHORIZED, "pairing link used or invalid").into_response();
     }
     if let Some(token) = &pairing.credential {
         return Json(serde_json::json!({ "token": token })).into_response();
@@ -436,7 +524,7 @@ async fn pair(
 fn socket_limits(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .write_buffer_size(0)
+        .write_buffer_size(WS_WRITE_BUFFER)
         .max_write_buffer_size(64 * 1024)
 }
 
@@ -464,13 +552,104 @@ struct Hello {
     dry_run: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Ack {
-    pub kind: String,
-    pub sequence: u32,
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+#[derive(Deserialize)]
+struct Ack {
+    kind: String,
+    sequence: u32,
+    ok: bool,
+    error: Option<String>,
+}
+
+pub(crate) struct PendingAck {
+    sequence: u32,
+    result: oneshot::Receiver<Result<()>>,
+    deadline: TokioInstant,
+}
+
+impl PendingAck {
+    pub(crate) fn new(
+        sequence: u32,
+        result: Result<oneshot::Receiver<Result<()>>>,
+        timeout: Duration,
+    ) -> Self {
+        let result = result.unwrap_or_else(|error| {
+            let (reply, result) = oneshot::channel();
+            let _ = reply.send(Err(error));
+            result
+        });
+        Self {
+            sequence,
+            result,
+            deadline: TokioInstant::now() + timeout,
+        }
+    }
+}
+
+pub(crate) async fn write_acks<S, M>(
+    socket: &mut S,
+    mut receiver: mpsc::Receiver<PendingAck>,
+    session: &InputSession,
+    text: impl Fn(String) -> M,
+) -> Result<()>
+where
+    S: Sink<M> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut peeked: Option<PendingAck> = None;
+    loop {
+        let mut current = match peeked.take() {
+            Some(pending) => pending,
+            None => match receiver.recv().await {
+                Some(pending) => pending,
+                None => return Ok(()),
+            },
+        };
+        let mut result = match tokio::time::timeout_at(current.deadline, &mut current.result).await
+        {
+            Ok(result) => result
+                .context("input request canceled")
+                .and_then(|result| result),
+            Err(_) => Err(anyhow!("input ACK timed out; result is uncertain")),
+        };
+        tokio::time::timeout(IO_TIMEOUT, async {
+            let mut batched = 0;
+            loop {
+                let sequence = current.sequence;
+                let payload = if let Err(error) = &result {
+                    session.cancel();
+                    serde_json::json!({
+                        "kind":"ack", "sequence":sequence, "ok":false, "error":error.to_string()
+                    })
+                    .to_string()
+                } else {
+                    format!(r#"{{"kind":"ack","sequence":{sequence},"ok":true}}"#)
+                };
+                socket.feed(text(payload)).await?;
+                batched += 1;
+                if result.is_err() || batched > ACK_QUEUE {
+                    break;
+                }
+                let Ok(mut next) = receiver.try_recv() else {
+                    break;
+                };
+                match next.result.try_recv() {
+                    Ok(ready) => result = ready,
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        peeked = Some(next);
+                        break;
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        result = Err(anyhow!("input request canceled"));
+                    }
+                }
+                current = next;
+            }
+            socket.flush().await?;
+            result
+        })
+        .await
+        .context("websocket ACK send timed out")??;
+    }
 }
 
 async fn send_json(socket: &mut WebSocket, value: &impl Serialize) -> Result<()> {
@@ -514,17 +693,9 @@ async fn control(mut socket: WebSocket, state: Arc<App>) -> Result<()> {
         bail!("invalid controller credential");
     }
     let id = secret()?;
-    {
-        let mut owner = state.owner.lock().await;
-        if owner.is_some() {
-            send_json(
-                &mut socket,
-                &serde_json::json!({"kind":"error", "error":"another controller is active"}),
-            )
-            .await?;
-            bail!("controller busy");
-        }
-        if let Err(error) = state.execute(Command::Release).await {
+    let (backend, session, expires_at) = match state.claim_owner(&id).await {
+        Ok(owner) => owner,
+        Err(error) => {
             send_json(
                 &mut socket,
                 &serde_json::json!({"kind":"error", "error":error.to_string()}),
@@ -532,81 +703,87 @@ async fn control(mut socket: WebSocket, state: Arc<App>) -> Result<()> {
             .await?;
             return Err(error);
         }
-        *owner = Some(Owner {
-            id: id.clone(),
-            last_seen: Instant::now(),
-            sequence: 0,
-        });
-    }
-    let result = async {
-        let (platform, dry_run) = if state.local.is_some() {
-            (std::env::consts::OS.to_owned(), state.dry_run)
-        } else {
-            let remote = state.remote.lock().await;
-            let remote = remote.as_ref().context("daemon disconnected")?;
-            (remote.platform.clone(), remote.dry_run)
-        };
-        send_json(
-            &mut socket,
-            &serde_json::json!({
-                "kind":"ready", "session":id, "protocol":1,
-                "platform":platform, "dry_run":dry_run,
-                "transport":if state.local.is_some() {"direct"} else {"relay"},
-                "lease_ms":LEASE.as_millis()
-            }),
-        )
-        .await?;
-        loop {
-            let message = tokio::select! {
-                _ = stopping.changed() => break,
-                message = tokio::time::timeout(LEASE, socket.recv()) => {
-                    message.context("controller idle timeout")?
-                }
-            };
-            let Some(message) = message else { break };
-            let bytes = match message? {
-                Message::Binary(bytes) => bytes,
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Text(_) => bail!("expected binary control frame"),
-            };
-            let frame = Frame::decode(&bytes)?;
-            let mut owner = state.owner.lock().await;
-            let current = owner.as_mut().context("control lease expired")?;
-            ensure!(current.id == id, "control ownership changed");
-            ensure!(current.last_seen.elapsed() < LEASE, "control lease expired");
-            ensure!(
-                current.sequence.checked_add(1) == Some(frame.sequence),
-                "non-contiguous sequence; reconnect without replay"
-            );
-            current.sequence = frame.sequence;
-            current.last_seen = Instant::now();
-            let applied = state.execute(frame.command).await;
-            let error = applied.as_ref().err().map(ToString::to_string);
-            drop(owner);
-            send_json(
-                &mut socket,
-                &Ack {
-                    kind: "ack".into(),
-                    sequence: frame.sequence,
-                    ok: applied.is_ok(),
-                    error,
-                },
-            )
-            .await?;
-            applied?;
-        }
-        Ok(())
-    }
-    .await;
+    };
+    let (platform, dry_run, transport) = match &backend {
+        Backend::Local(_) => (std::env::consts::OS, state.dry_run, "direct"),
+        Backend::Relay(remote) => (remote.platform.as_str(), remote.dry_run, "relay"),
+    };
+    if let Err(error) = send_json(
+        &mut socket,
+        &serde_json::json!({
+            "kind":"ready", "session":id, "protocol":1,
+            "platform":platform, "dry_run":dry_run, "transport":transport,
+            "lease_ms":LEASE.as_millis()
+        }),
+    )
+    .await
     {
-        let mut owner = state.owner.lock().await;
-        if owner.as_ref().is_some_and(|owner| owner.id == id) {
-            *owner = None;
-            state.release().await;
-        }
+        state.release_owner(|owner| owner.id == id).await;
+        return Err(error);
     }
-    let _ = tokio::time::timeout(IO_TIMEOUT, socket.close()).await;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ack_tx, ack_rx) = mpsc::channel(ACK_QUEUE);
+    let result = {
+        let read = async {
+            let mut deadline = TokioInstant::from_std(expires_at);
+            loop {
+                let permit = tokio::time::timeout_at(deadline, ack_tx.reserve())
+                    .await
+                    .context("controller idle timeout")?
+                    .context("ACK writer stopped")?;
+                let message = tokio::time::timeout_at(deadline, ws_rx.next())
+                    .await
+                    .context("controller idle timeout")?;
+                let Some(message) = message else {
+                    return Ok(());
+                };
+                let bytes = match message? {
+                    Message::Binary(bytes) => bytes,
+                    Message::Close(_) => return Ok(()),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Text(_) => bail!("expected binary control frame"),
+                };
+                let frame = Frame::decode(&bytes)?;
+                {
+                    let mut owner = state.owner.lock().await;
+                    let current = owner.as_mut().context("control lease expired")?;
+                    ensure!(current.id == id, "control ownership changed");
+                    let now = Instant::now();
+                    ensure!(
+                        now.duration_since(current.last_seen) < LEASE,
+                        "control lease expired"
+                    );
+                    ensure!(
+                        current.sequence.checked_add(1) == Some(frame.sequence),
+                        "non-contiguous sequence; reconnect without replay"
+                    );
+                    current.sequence = frame.sequence;
+                    current.last_seen = now;
+                    session.renew(now);
+                    deadline = TokioInstant::from_std(now + LEASE);
+                }
+                let submitted = backend.submit(frame.command, Some(&session));
+                let failed = submitted.is_err();
+                permit.send(PendingAck::new(
+                    frame.sequence,
+                    submitted,
+                    backend.timeout(),
+                ));
+                if failed {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = write_acks(&mut ws_tx, ack_rx, &session, |text| Message::Text(text.into())) => result,
+            _ = stopping.wait_for(|stopping| *stopping) => Ok(()),
+            result = read => result,
+        }
+    };
+    session.cancel();
+    state.release_owner(|owner| owner.id == id).await;
+    let _ = tokio::time::timeout(IO_TIMEOUT, ws_tx.close()).await;
     result
 }
 
@@ -630,89 +807,267 @@ async fn remote_socket(mut socket: WebSocket, state: Arc<App>) -> Result<()> {
         same_secret(&state.daemon_token, &hello.token),
         "invalid daemon credential"
     );
-    let id = secret()?;
     let platform = hello.platform.context("daemon platform is required")?;
     ensure!(
         matches!(platform.as_str(), "macos" | "windows" | "linux"),
         "unsupported daemon platform"
     );
     let dry_run = hello.dry_run.context("daemon dry_run flag is required")?;
-    let (sender, mut receiver) = mpsc::channel::<RemoteRequest>(32);
+    // Keep an extra queue slot for cleanup even when all controller slots are in use.
+    let (sender, receiver) = mpsc::channel(ACK_QUEUE + 2);
+    let (closing, mut close) = watch::channel(false);
+    let link = Arc::new(RemoteLink {
+        sender,
+        closing,
+        platform,
+        dry_run,
+    });
     {
         let mut remote = state.remote.lock().await;
         ensure!(remote.is_none(), "a daemon is already connected");
         send_json(&mut socket, &serde_json::json!({"kind":"ready"})).await?;
-        *remote = Some(RemoteLink {
-            id: id.clone(),
-            sender,
-            platform,
-            dry_run,
-        });
+        *remote = Some(link.clone());
     }
     tracing::info!("daemon connected");
-    let result = async {
-        let mut sequence = 0_u32;
-        let mut interval = tokio::time::interval(Duration::from_millis(350));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let request = tokio::select! {
-                _ = stopping.changed() => break,
-                request = receiver.recv() => request,
-                _ = interval.tick() => {
-                    // This is a transport ping, not a control lease renewal.
-                    tokio::time::timeout(IO_TIMEOUT, socket.send(Message::Ping(vec![].into()))).await??;
-                    continue;
-                }
-                incoming = socket.recv() => {
-                    match incoming {
-                        Some(Ok(Message::Pong(_) | Message::Ping(_))) => continue,
-                        Some(Ok(Message::Close(_))) | None => bail!("daemon disconnected"),
-                        Some(Err(error)) => return Err(error.into()),
-                        _ => bail!("unexpected unsolicited daemon message"),
-                    }
-                }
-            };
-            let Some(request) = request else { break };
-            if request.reply.is_closed() {
-                continue;
-            }
-            sequence = sequence.checked_add(1).context("daemon sequence exhausted")?;
-            let frame = Frame { sequence, command: request.command };
-            let exchange = async {
-                socket.send(Message::Binary(frame.encode().into())).await?;
-                loop {
-                    match socket.recv().await.context("daemon disconnected")?? {
-                        Message::Text(text) => {
-                            let ack: Ack = serde_json::from_str(&text)?;
-                            ensure!(ack.kind == "ack" && ack.sequence == sequence, "invalid daemon ACK");
-                            if !ack.ok {
-                                bail!("{}", ack.error.as_deref().unwrap_or("daemon input failed"));
-                            }
-                            break;
-                        }
-                        Message::Ping(_) | Message::Pong(_) => continue,
-                        _ => bail!("unexpected daemon reply"),
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let applied = match tokio::time::timeout(IO_TIMEOUT, exchange).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!("daemon ACK timed out; result is uncertain")),
-            };
-            let failed = applied.is_err();
-            let _ = request.reply.send(applied);
-            if failed {
-                bail!("daemon command failed; closing transport");
-            }
-        }
-        Ok(())
-    }.await;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (pending_tx, pending_rx) = mpsc::channel(RELAY_WINDOW);
+    let result = tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stopping| *stopping) => Ok(()),
+        _ = close.wait_for(|closing| *closing) => Ok(()),
+        result = read_remote(&mut ws_rx, pending_rx) => result,
+        result = write_remote(&mut ws_tx, receiver, pending_tx) => result,
+    };
+    link.closing.send_replace(true);
+    // Closing a SplitSink can flush buffered commands. On failure, drop the transport instead.
+    drop((ws_tx, ws_rx));
     let mut remote = state.remote.lock().await;
-    if remote.as_ref().is_some_and(|remote| remote.id == id) {
+    if remote
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &link))
+    {
         *remote = None;
     }
-    drop(remote);
-    let _ = tokio::time::timeout(IO_TIMEOUT, socket.close()).await;
     result
+}
+
+struct RemotePending {
+    sequence: u32,
+    reply: oneshot::Sender<Result<()>>,
+    deadline: TokioInstant,
+    _slot: OwnedSemaphorePermit,
+}
+
+async fn write_remote(
+    socket: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    mut receiver: mpsc::Receiver<RemoteRequest>,
+    pending: mpsc::Sender<RemotePending>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(RELAY_WINDOW));
+    let mut sequence = 0_u32;
+    let mut interval = tokio::time::interval(Duration::from_millis(350));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let (slot, request) = tokio::select! {
+            biased;
+            _ = interval.tick() => {
+                // This is a transport ping, not a control lease renewal.
+                tokio::time::timeout(IO_TIMEOUT, socket.send(Message::Ping(vec![].into()))).await??;
+                continue;
+            }
+            next = async { (slots.clone().acquire_owned().await, receiver.recv().await) } => next,
+        };
+        let Some(mut request) = request else {
+            return Ok(());
+        };
+        let mut slot = slot?;
+        tokio::time::timeout(IO_TIMEOUT, async {
+            let mut wrote = false;
+            for index in 0..RELAY_WINDOW {
+                let live = match &request.session {
+                    Some(session) => {
+                        !request.reply.is_closed() && session.is_active(Instant::now())
+                    }
+                    None => true, // An unscoped release is the cleanup fence.
+                };
+                if live {
+                    sequence = sequence
+                        .checked_add(1)
+                        .context("daemon sequence exhausted")?;
+                    let frame = Frame {
+                        sequence,
+                        command: request.command,
+                    };
+                    pending
+                        .try_send(RemotePending {
+                            sequence,
+                            reply: request.reply,
+                            deadline: TokioInstant::now() + IO_TIMEOUT,
+                            _slot: slot,
+                        })
+                        .context("daemon ACK queue unavailable")?;
+                    socket.feed(Message::Binary(frame.encode().into())).await?;
+                    wrote = true;
+                } else {
+                    drop(slot);
+                }
+                if index + 1 == RELAY_WINDOW {
+                    break;
+                }
+                let Ok(next_slot) = slots.clone().try_acquire_owned() else {
+                    break;
+                };
+                let Ok(next) = receiver.try_recv() else { break };
+                slot = next_slot;
+                request = next;
+            }
+            if wrote {
+                socket.flush().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("daemon send timed out")??;
+    }
+}
+
+async fn read_remote(
+    socket: &mut (impl Stream<Item = Result<Message, axum::Error>> + Unpin),
+    mut pending: mpsc::Receiver<RemotePending>,
+) -> Result<()> {
+    let mut expected = VecDeque::<RemotePending>::with_capacity(RELAY_WINDOW);
+    loop {
+        let timeout = async {
+            match expected.front() {
+                Some(next) => tokio::time::sleep_until(next.deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        let incoming = tokio::select! {
+            biased;
+            next = pending.recv() => {
+                let Some(next) = next else { bail!("daemon writer stopped") };
+                expected.push_back(next);
+                continue;
+            }
+            _ = timeout => {
+                let error = "daemon ACK timed out; result is uncertain";
+                let _ = expected.pop_front().unwrap().reply.send(Err(anyhow!("{error}")));
+                bail!("{error}");
+            }
+            incoming = socket.next() => incoming,
+        };
+        match incoming.context("daemon disconnected")?? {
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Close(_) => bail!("daemon disconnected"),
+            Message::Text(text) => {
+                let request = expected
+                    .pop_front()
+                    .context("unexpected unsolicited daemon ACK")?;
+                let result = (|| {
+                    let ack: Ack = serde_json::from_str(&text)?;
+                    ensure!(
+                        ack.kind == "ack" && ack.sequence == request.sequence,
+                        "invalid daemon ACK"
+                    );
+                    ensure!(
+                        ack.ok,
+                        "{}",
+                        ack.error.as_deref().unwrap_or("daemon input failed")
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })();
+                let failed = result.is_err();
+                let _ = request.reply.send(result);
+                ensure!(!failed, "daemon command failed; closing transport");
+            }
+            _ => bail!("unexpected daemon reply"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        convert::Infallible,
+        pin::Pin,
+        task::{Context as TaskContext, Poll},
+    };
+
+    #[derive(Default)]
+    struct RecordingSink {
+        messages: Vec<String>,
+        flushes: usize,
+    }
+
+    impl Sink<String> for RecordingSink {
+        type Error = Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, message: String) -> Result<(), Self::Error> {
+            self.messages.push(message);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            context: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(context)
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_acks_flush_together_and_stop_at_the_first_failure() {
+        let session = InputSession::default();
+        let (sender, receiver) = mpsc::channel(ACK_QUEUE);
+        for sequence in 1..=4 {
+            let (reply, result) = oneshot::channel();
+            reply
+                .send(if sequence == 3 {
+                    Err(anyhow!("input failed"))
+                } else {
+                    Ok(())
+                })
+                .unwrap();
+            sender
+                .try_send(PendingAck::new(sequence, Ok(result), INPUT_TIMEOUT))
+                .unwrap();
+        }
+        let mut sink = RecordingSink::default();
+        assert!(
+            write_acks(&mut sink, receiver, &session, |text| text)
+                .await
+                .is_err()
+        );
+        assert_eq!(sink.flushes, 1);
+        let acks: Vec<_> = sink
+            .messages
+            .iter()
+            .map(|message| serde_json::from_str::<Ack>(message).unwrap())
+            .collect();
+        assert_eq!(
+            acks.iter()
+                .map(|ack| (ack.sequence, ack.ok))
+                .collect::<Vec<_>>(),
+            [(1, true), (2, true), (3, false)]
+        );
+        assert_eq!(acks[2].error.as_deref(), Some("input failed"));
+        assert!(!session.is_active(Instant::now()));
+    }
 }

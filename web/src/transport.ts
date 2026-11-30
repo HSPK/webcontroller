@@ -1,4 +1,4 @@
-import { encodeFrame } from "./protocol";
+import { createFrameEncoder } from "./protocol";
 import type { CommandKind, CommandValues, EmptyKind } from "./protocol";
 import { errorMessage, isAuthenticationError } from "./errors";
 
@@ -54,20 +54,33 @@ function parseMessage(data: unknown): Ready | Ack | { kind: "error"; error?: str
   throw new Error("收到未知的服务端消息");
 }
 
-export class Controller extends EventTarget {
+export class Controller {
   socket: WebSocket | null = null;
   sequence = 0;
   ready = false;
   pending = new Map<number, Pending>();
   timer: ReturnType<typeof setInterval> | null = null;
   private connectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private lastSentAt = -Infinity;
+  private readonly encodeFrame = createFrameEncoder();
+  private readonly listeners: { [K in keyof Events]: ((detail: Events[K]) => void)[] } = {
+    state: [], latency: [],
+  };
 
   private emit<K extends keyof Events>(kind: K, detail: Events[K]): void {
-    this.dispatchEvent(new CustomEvent(kind, { detail }));
+    const listeners = this.listeners[kind];
+    for (let index = 0, count = listeners.length; index < count; index++) {
+      try {
+        listeners[index](detail);
+      } catch (error) {
+        if (typeof globalThis.reportError === "function") globalThis.reportError(error);
+        else queueMicrotask(() => { throw error; });
+      }
+    }
   }
 
   on<K extends keyof Events>(kind: K, listener: (detail: Events[K]) => void): void {
-    this.addEventListener(kind, (event) => listener((event as CustomEvent<Events[K]>).detail));
+    this.listeners[kind].push(listener);
   }
 
   connect(token: string): void {
@@ -84,7 +97,7 @@ export class Controller extends EventTarget {
     this.socket = socket;
     this.sequence = 0;
     this.connectTimeout = setTimeout(() => {
-      if (this.socket === socket && !this.ready) this.close("连接超时，请检查电脑端与网络");
+      if (this.socket === socket && !this.ready) this.close("连接超时");
     }, 4000);
     socket.addEventListener("open", () => {
       if (this.socket === socket) socket.send(JSON.stringify({ token }));
@@ -97,13 +110,17 @@ export class Controller extends EventTarget {
           this.clearConnectTimeout();
           this.ready = true;
           this.emit("state", { ...message, connected: true });
+          if (this.socket !== socket) return;
           this.timer = setInterval(() => {
+            const now = performance.now();
             const oldest = this.pending.values().next().value;
-            if (oldest && performance.now() - oldest.started >= 1000) {
-              this.close("输入确认超时，结果可能不确定；未自动重试");
+            if (oldest && now - oldest.started >= 1200) {
+              this.close("响应超时");
               return;
             }
-            this.send("heartbeat").catch(() => {});
+            if (now - this.lastSentAt >= 200) {
+              this.send("heartbeat").catch(() => {});
+            }
           }, 250);
           this.send("heartbeat").catch(() => {});
         } else if (message.kind === "ack") {
@@ -111,14 +128,16 @@ export class Controller extends EventTarget {
           if (!entry || typeof message.ok !== "boolean") throw new Error("收到无效的输入确认");
           this.pending.delete(message.sequence);
           if (message.ok) {
-            this.emit("latency", Math.round(performance.now() - entry.started));
+            if (entry.kind !== "text") {
+              this.emit("latency", Math.round(performance.now() - entry.started));
+            }
             entry.resolve(message);
           } else {
             entry.reject(new Error(errorMessage(message.error || "电脑端输入失败")));
-            this.close(message.error || "电脑端输入失败，连接已关闭");
+            this.close(message.error || "电脑端输入失败");
           }
         } else if (message.kind === "error") {
-          this.close(message.error || "连接被拒绝，请检查电脑端后重新连接");
+          this.close(message.error || "连接被拒绝");
         } else {
           throw new Error("收到未知的服务端消息");
         }
@@ -130,10 +149,10 @@ export class Controller extends EventTarget {
       if (this.socket !== socket) return;
       const authFailed = isAuthenticationError(event.reason)
         || [4001, 4401].includes(event.code) || (!this.ready && event.code === 1008);
-      this.close(authFailed ? "unauthorized" : event.reason || "连接已断开，按键会由电脑端自动释放", { authFailed });
+      this.close(authFailed ? "unauthorized" : event.reason || "连接已断开", { authFailed });
     });
     socket.addEventListener("error", () => {
-      if (this.socket === socket) this.close("网络连接失败，请检查 Wi-Fi 和防火墙");
+      if (this.socket === socket) this.close("网络连接失败");
     });
   }
 
@@ -146,23 +165,25 @@ export class Controller extends EventTarget {
         return;
       }
       if (this.pending.size >= 32 || this.socket.bufferedAmount > 8192) {
-        this.close("网络拥塞，已暂停控制，避免积压输入");
-        reject(new Error("网络拥塞；未自动重试"));
+        this.close("网络拥塞，已暂停");
+        reject(new Error("网络拥塞"));
         return;
       }
       let frame;
       try {
-        frame = encodeFrame(this.sequence + 1, kind, value);
+        frame = this.encodeFrame(this.sequence + 1, kind, value);
       } catch (error) {
         reject(error);
         return;
       }
       const sequence = ++this.sequence;
-      this.pending.set(sequence, { resolve, reject, started: performance.now(), kind });
+      const started = performance.now();
+      this.lastSentAt = started;
+      this.pending.set(sequence, { resolve, reject, started, kind });
       try {
         this.socket.send(frame);
       } catch (error) {
-        this.close(`发送失败，结果可能不确定：${errorMessage(error)}`);
+        this.close(`发送失败：${errorMessage(error)}`);
       }
     });
   }
@@ -194,6 +215,6 @@ export class Controller extends EventTarget {
   suspend(): void {
     if (!this.socket && !this.ready) return;
     if (this.ready) this.send("release").catch(() => {});
-    this.close("切换应用后已暂停控制，以免误触。重新连接即可继续，之前的输入不会重放。", { suspended: true });
+    this.close("已切到后台", { suspended: true });
   }
 }

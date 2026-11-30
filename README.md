@@ -119,7 +119,7 @@ old custom-key links. Pairing attempts remain rate-limited.
 The QR code uses the first detected non-loopback IPv4 interface. If that is a VPN
 or virtual adapter, open the printed pairing link for the actual Wi-Fi address instead.
 
-By default, pairing links expire after **five minutes** and are **single-use**. A fragment-based
+By default, pairing links do not expire and are **single-use**. A fragment-based
 ticket is exchanged for a credential held in the tab's `sessionStorage`; the fragment
 is then removed from browser history. Credentials are not placed in HTTP request URLs
 or WebSocket query strings. If session storage is unavailable, the UI warns that
@@ -226,22 +226,24 @@ on the audio device itself.
 | Tap | Left click |
 | Tap with two fingers | Right click |
 | Slide two fingers | Natural vertical/horizontal scrolling |
+| Slide one finger on the right-edge strip | Vertical scrolling |
 | Hold still for 350 ms, then move | Left-button drag; lift to release |
 | Hold the separate left/right button and move | Drag with an explicit mouse button |
 | Tap **Double click** | A left-button double click |
 
 Motion starts immediately after gesture recognition, without waiting for the
 next display frame. Subsequent updates are combined on a **4 ms scheduling budget**
-with at most **two automatically sent motion commands awaiting ACK** per touchpad.
+with at most **six automatically sent motion commands awaiting ACK** per touchpad.
 When capacity is exhausted, deltas accumulate locally and resume as soon as an ACK
 frees capacity, rather than building a long sequence of stale movement packets.
 Button boundaries force the final pending motion out before click/release commands;
 this flush can temporarily exceed the automatic motion window to preserve ordering.
 Browser/OS scheduling can delay timers; this is not a hard real-time guarantee.
 
-Lifting one finger after scrolling does not turn the remaining finger
-into a cursor movement or an accidental click. Desktop wheel events also scroll
-the remote computer. Pressing the surface does not highlight the whole region.
+A flick on either surface glides to a stop. With two fingers, the glide starts
+when the first finger lifts; the remaining finger cannot move the cursor or click.
+Pause before lifting to avoid a glide, or touch down again to stop one immediately.
+Desktop wheel events pass through without added momentum.
 
 ### Designed around the phone
 
